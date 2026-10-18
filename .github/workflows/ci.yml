@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+        python: ['3.11', '3.14']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.11.2'
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+      - name: Install locked dependencies
+        run: uv sync --locked --extra dev
+      - name: Check public source
+        run: python check_source.py
+      - name: Check whitespace
+        run: git diff --check
+      - name: Test without game inputs
+        run: uv run --locked pytest -q -ra
+      - name: Build source distribution and wheel
+        run: uv build
+
+  windows-package:
+    runs-on: windows-2022
+    needs: test
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.11.2'
+          python-version: '3.14'
+          enable-cache: true
+      - name: Install locked dependencies
+        run: uv sync --locked --extra dev
+      - name: Set up UPX
+        id: upx
+        uses: ./.github/actions/setup-upx
+      - name: Build, smoke-test and package
+        env:
+          UPX_DIR: ${{ steps.upx.outputs.directory }}
+        run: uv run --locked python build.py --upx-dir "$env:UPX_DIR"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: hbrip-windows-x64
+          path: |
+            dist/releases/*.zip
+            dist/releases/*.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

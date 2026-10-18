@@ -1,0 +1,26 @@
+name: Set up UPX
+description: Download and verify the Windows x64 UPX build used for packaging.
+outputs:
+  directory:
+    description: Directory containing upx.exe
+    value: ${{ steps.download.outputs.directory }}
+runs:
+  using: composite
+  steps:
+    - id: download
+      shell: pwsh
+      run: |
+        $upxVersion = '5.2.1'
+        $upxChecksum = 'eabc6792a347d45e945be7748423e7868fd01b0d2bcaa2f4b1031fd71ff69bda'
+        $upxRoot = Join-Path $env:RUNNER_TEMP 'hbrip-upx'
+        New-Item -ItemType Directory -Path $upxRoot -Force | Out-Null
+        $upxZip = Join-Path $upxRoot 'upx.zip'
+        Invoke-WebRequest "https://github.com/upx/upx/releases/download/v$upxVersion/upx-$upxVersion-win64.zip" -OutFile $upxZip
+        if ((Get-FileHash -LiteralPath $upxZip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $upxChecksum) {
+          throw 'UPX archive checksum mismatch.'
+        }
+        Expand-Archive -LiteralPath $upxZip -DestinationPath $upxRoot -Force
+        $upxDirectory = Join-Path $upxRoot "upx-$upxVersion-win64"
+        & (Join-Path $upxDirectory 'upx.exe') --version
+        if ($LASTEXITCODE -ne 0) { throw 'UPX executable check failed.' }
+        "directory=$upxDirectory" >> $env:GITHUB_OUTPUT

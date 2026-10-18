@@ -1,0 +1,57 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  release-assets:
+    if: startsWith(github.event.release.tag_name, 'hbrip-v')
+    runs-on: windows-2022
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.11.2'
+          python-version: '3.14'
+          enable-cache: true
+      - name: Set up UPX
+        id: upx
+        uses: ./.github/actions/setup-upx
+      - name: Install locked dependencies
+        run: uv sync --locked --extra dev
+      - name: Build, test and package release
+        env:
+          UPX_DIR: ${{ steps.upx.outputs.directory }}
+        run: |
+          $version = $env:RELEASE_TAG -replace '^hbrip-v', ''
+          uv run --locked python build.py --version $version --upx-dir "$env:UPX_DIR"
+          if ($LASTEXITCODE -ne 0) { throw 'Release validation or packaging failed.' }
+      - name: Attach assets to published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $version = $env:RELEASE_TAG -replace '^hbrip-v', ''
+          $package = Join-Path 'dist/releases' "hbrip-$version-windows-x64.zip"
+          $assets = @($package, "$package.sha256")
+          foreach ($asset in $assets) {
+            if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Missing release asset: $asset" }
+          }
+          gh release upload $env:RELEASE_TAG @assets --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'Release asset upload failed.' }
