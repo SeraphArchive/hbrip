@@ -4,7 +4,9 @@
 
 pub mod discovery;
 pub mod local_assets;
+pub mod manifest;
 pub mod parser;
+pub mod projections;
 pub mod sources;
 
 pub use discovery::{
@@ -17,9 +19,17 @@ pub use local_assets::{
     encrypt_local_assets_json, load_local_assets_list, load_local_assets_list_with_key,
     sound_file_hash_name, LocalAssetsListResult, RoutingDiscrepancy,
 };
+pub use manifest::write_manifest;
 pub use parser::{
     internal_id_basename, AbroInfo, Catalog, CatalogBundleEntry, CatalogKey, CatalogLocation,
     DecodedAddress,
+};
+pub use projections::{
+    collision_refusal, dependency_edges, encode_key, preflight_refusal, write_bundle_dependencies,
+    write_bundle_sources_report, write_resource_locations, DependencyEdge,
+    BUNDLE_DEPENDENCIES_FORMAT, BUNDLE_DEPENDENCIES_SCHEMA_VERSION, BUNDLE_SOURCES_FORMAT,
+    BUNDLE_SOURCES_SCHEMA_VERSION, NOT_A_BUNDLE, RESOURCE_LOCATIONS_FORMAT,
+    RESOURCE_LOCATIONS_SCHEMA_VERSION, SHA256_BASIS, UNRESOLVED_BUNDLE_FILE,
 };
 pub use sources::{
     compute_bundle_identity, discover_cache_roots, discover_cache_roots_with_options,

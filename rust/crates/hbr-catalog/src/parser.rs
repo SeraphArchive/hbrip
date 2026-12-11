@@ -4,7 +4,7 @@
 //! declared dependency edges, and AssetBundleRequestOptions (`hash`, `crc`,
 //! `bundle_size`, `bundle_name`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -37,7 +37,23 @@ pub enum CatalogKey {
     Str(String),
     Int(i64),
     Bool(bool),
-    Hash(String),
+    Hash128([u32; 4]),
+    Null,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PyEqKey<'a> {
+    Str(&'a str),
+    IntOrBool(i64),
+    Hash128([u32; 4]),
+    Null,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PyEqKeyOwned {
+    Str(String),
+    IntOrBool(i64),
+    Hash128([u32; 4]),
     Null,
 }
 
@@ -49,16 +65,92 @@ impl CatalogKey {
         }
     }
 
+    /// Lowercase 32-character hex representation for a `Hash128` key
+    /// (little-endian encoding of the 4 words, matching `struct.pack("<IIII", ...).hex()`).
+    pub fn hash128_hex(&self) -> Option<String> {
+        match self {
+            Self::Hash128(words) => {
+                let mut hex = String::with_capacity(32);
+                for w in words {
+                    for b in w.to_le_bytes() {
+                        use std::fmt::Write;
+                        let _ = write!(&mut hex, "{b:02x}");
+                    }
+                }
+                Some(hex)
+            }
+            _ => None,
+        }
+    }
+
     /// String representation matching Python `ingest_l0` (`str` as-is, non-strings JSON-encoded).
     pub fn to_index_key(&self) -> String {
         match self {
             Self::Str(s) => s.clone(),
             Self::Int(n) => n.to_string(),
             Self::Bool(b) => b.to_string(),
-            Self::Hash(h) => serde_json::to_string(h).unwrap_or_else(|_| h.clone()),
+            Self::Hash128(words) => {
+                format!("[{}, {}, {}, {}]", words[0], words[1], words[2], words[3])
+            }
             Self::Null => "null".to_string(),
         }
     }
+
+    /// Python-style `repr(...)` formatting matching `hbrip.catalog_locations.collision_refusal`.
+    pub fn py_repr(&self) -> String {
+        match self {
+            Self::Null => "None".to_string(),
+            Self::Bool(true) => "True".to_string(),
+            Self::Bool(false) => "False".to_string(),
+            Self::Int(n) => n.to_string(),
+            Self::Hash128(w) => format!("({}, {}, {}, {})", w[0], w[1], w[2], w[3]),
+            Self::Str(s) => py_repr_str(s),
+        }
+    }
+
+    fn py_eq_key(&self) -> PyEqKey<'_> {
+        match self {
+            Self::Str(s) => PyEqKey::Str(s.as_str()),
+            Self::Int(n) => PyEqKey::IntOrBool(*n),
+            Self::Bool(b) => PyEqKey::IntOrBool(i64::from(*b)),
+            Self::Hash128(w) => PyEqKey::Hash128(*w),
+            Self::Null => PyEqKey::Null,
+        }
+    }
+
+    fn to_py_eq_key_owned(&self) -> PyEqKeyOwned {
+        match self {
+            Self::Str(s) => PyEqKeyOwned::Str(s.clone()),
+            Self::Int(n) => PyEqKeyOwned::IntOrBool(*n),
+            Self::Bool(b) => PyEqKeyOwned::IntOrBool(i64::from(*b)),
+            Self::Hash128(w) => PyEqKeyOwned::Hash128(*w),
+            Self::Null => PyEqKeyOwned::Null,
+        }
+    }
+}
+
+fn py_repr_str(s: &str) -> String {
+    let use_double = s.contains('\'') && !s.contains('"');
+    let quote = if use_double { '"' } else { '\'' };
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push(quote);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\'' if !use_double => out.push_str("\\'"),
+            '"' if use_double => out.push_str("\\\""),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "\\x{:02x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,13 +175,17 @@ impl CatalogLocation {
     }
 
     pub fn bundle_file(&self) -> Option<String> {
-        if let Some(iid) = &self.internal_id {
-            let base = internal_id_basename(iid);
-            if !base.is_empty() {
-                return Some(base.to_string());
+        if let Some(iid) = self.internal_id.as_deref() {
+            if !iid.is_empty() {
+                let base = internal_id_basename(iid);
+                return (!base.is_empty()).then(|| base.to_string());
             }
         }
-        self.abro.as_ref().and_then(|a| a.bundle_name.clone())
+        self.abro
+            .as_ref()
+            .and_then(|a| a.bundle_name.as_deref())
+            .filter(|bn| !bn.is_empty())
+            .map(str::to_string)
     }
 }
 
@@ -111,17 +207,28 @@ pub struct DecodedAddress {
     pub location_ordinal: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Catalog {
     pub locator_id: Option<String>,
     pub build_result_hash: Option<String>,
     pub sha256: String,
+    pub sha256_measured: bool,
     pub version: i32,
     pub locations: HashMap<u32, CatalogLocation>,
     pub key_entries: Vec<(CatalogKey, Vec<u32>)>,
+    pub key_collisions: Vec<CatalogKey>,
 }
 
 impl Catalog {
+    /// Measured SHA-256 digest of the exact `catalog.bin` bytes parsed, or `None`
+    /// when the catalog was constructed without parsed bytes.
+    pub fn catalog_sha256(&self) -> Option<&str> {
+        if self.sha256_measured && !self.sha256.is_empty() {
+            Some(self.sha256.as_str())
+        } else {
+            None
+        }
+    }
     pub fn read_file(path: &Path) -> AssetResult<(Self, Vec<u8>)> {
         let bytes = fs::read(path)?;
         let cat = Self::read_bytes(&bytes)?;
@@ -168,6 +275,8 @@ impl Catalog {
         }
 
         let mut key_entries = Vec::with_capacity(kl.len() / 2);
+        let mut key_collisions = Vec::new();
+        let mut seen_keys: HashSet<PyEqKeyOwned> = HashSet::with_capacity(kl.len() / 2);
         let mut locations: HashMap<u32, CatalogLocation> = HashMap::new();
         let mut stack: Vec<u32> = Vec::new();
 
@@ -178,6 +287,9 @@ impl Catalog {
                 if !locations.contains_key(&lo) {
                     stack.push(lo);
                 }
+            }
+            if !seen_keys.insert(key.to_py_eq_key_owned()) {
+                key_collisions.push(key.clone());
             }
             key_entries.push((key, loc_offs));
         }
@@ -231,10 +343,229 @@ impl Catalog {
             locator_id,
             build_result_hash,
             sha256: digest,
+            sha256_measured: true,
             version,
             locations,
             key_entries,
+            key_collisions,
         })
+    }
+
+    /// Last-wins resource view in first-appearance key order, matching Python
+    /// `dict` insertion-order overwrite semantics (including `Bool(true) == Int(1)`
+    /// and `Bool(false) == Int(0)`).
+    pub fn resources_last_wins(&self) -> Vec<(&CatalogKey, &[u32])> {
+        let mut out: Vec<(&CatalogKey, &[u32])> = Vec::with_capacity(self.key_entries.len());
+        let mut index_by_key: HashMap<PyEqKey<'_>, usize> =
+            HashMap::with_capacity(self.key_entries.len());
+        for (key, loc_offs) in &self.key_entries {
+            let eq_key = key.py_eq_key();
+            if let Some(&idx) = index_by_key.get(&eq_key) {
+                out[idx].1 = loc_offs.as_slice();
+            } else {
+                let idx = out.len();
+                index_by_key.insert(eq_key, idx);
+                out.push((key, loc_offs.as_slice()));
+            }
+        }
+        out
+    }
+
+    /// On-disk bundle filename -> first-seen bundle location in DFS traversal
+    /// order over `resources_last_wins()`, matching Python `Catalog.bundle_locations()`.
+    pub fn bundle_locations_ordered(&self) -> Vec<(String, &CatalogLocation)> {
+        let mut out: Vec<(String, &CatalogLocation)> = Vec::new();
+        let mut seen_files: HashSet<String> = HashSet::new();
+        let mut seen_offsets: HashSet<u32> = HashSet::new();
+        let mut stack: Vec<u32> = Vec::new();
+
+        for (_, loc_offs) in self.resources_last_wins() {
+            for &lo in loc_offs {
+                if seen_offsets.contains(&lo) {
+                    continue;
+                }
+                stack.push(lo);
+                while let Some(off) = stack.pop() {
+                    if !seen_offsets.insert(off) {
+                        continue;
+                    }
+                    let Some(loc) = self.locations.get(&off) else {
+                        continue;
+                    };
+                    if loc.is_bundle() {
+                        if let Some(bf) = loc.bundle_file() {
+                            if seen_files.insert(bf.clone()) {
+                                out.push((bf, loc));
+                            }
+                        }
+                    }
+                    for &dep_off in loc.dep_offsets.iter().rev() {
+                        if !seen_offsets.contains(&dep_off) {
+                            stack.push(dep_off);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Owner bundle -> ordered unique dependency bundle files, matching Python
+    /// `Catalog.bundle_deps()` (owner-first, encounter order, includes owners
+    /// with 0 extra deps as `vec![]`, excludes self-edges).
+    pub fn bundle_deps_ordered(&self) -> Vec<(String, Vec<String>)> {
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        let mut owner_idx: HashMap<String, usize> = HashMap::new();
+        let mut seen_sets: Vec<HashSet<String>> = Vec::new();
+
+        for (_, loc_offs) in self.resources_last_wins() {
+            for &lo in loc_offs {
+                let Some(loc) = self.locations.get(&lo) else {
+                    continue;
+                };
+                let db = self.dependency_bundle_files(loc);
+                let Some(owner) = db.first() else {
+                    continue;
+                };
+                let idx = if let Some(&i) = owner_idx.get(owner) {
+                    i
+                } else {
+                    let i = out.len();
+                    owner_idx.insert(owner.clone(), i);
+                    out.push((owner.clone(), Vec::new()));
+                    seen_sets.push(HashSet::new());
+                    i
+                };
+                let out_list = &mut out[idx].1;
+                let seen = &mut seen_sets[idx];
+                for dep in db.iter().skip(1) {
+                    if dep != owner && seen.insert(dep.clone()) {
+                        out_list.push(dep.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// String address/label -> ordered unique bundle files among its locations
+    /// and their direct dependencies, matching Python `Catalog.address_to_bundles()`.
+    pub fn address_to_bundles(&self) -> Vec<(String, Vec<String>)> {
+        let mut out = Vec::new();
+        for (key, loc_offs) in self.resources_last_wins() {
+            let Some(skey) = key.as_str() else {
+                continue;
+            };
+            let mut bundles: Vec<String> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            for &lo in loc_offs {
+                let Some(loc) = self.locations.get(&lo) else {
+                    continue;
+                };
+                if loc.is_bundle() {
+                    if let Some(bf) = loc.bundle_file() {
+                        if seen.insert(bf.clone()) {
+                            bundles.push(bf);
+                        }
+                    }
+                }
+                for &dep_off in &loc.dep_offsets {
+                    if let Some(dloc) = self.locations.get(&dep_off) {
+                        if dloc.is_bundle() {
+                            if let Some(bf) = dloc.bundle_file() {
+                                if seen.insert(bf.clone()) {
+                                    bundles.push(bf);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !bundles.is_empty() {
+                out.push((skey.to_string(), bundles));
+            }
+        }
+        out
+    }
+
+    /// String address -> ordered unique owning bundle file(s), matching Python
+    /// `Catalog.address_owner_bundles()` (omits non-string and ownerless keys).
+    pub fn address_owner_bundles(&self) -> Vec<(String, Vec<String>)> {
+        let mut out = Vec::new();
+        for (key, loc_offs) in self.resources_last_wins() {
+            let Some(skey) = key.as_str() else {
+                continue;
+            };
+            let mut owners: Vec<String> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            for &lo in loc_offs {
+                let Some(loc) = self.locations.get(&lo) else {
+                    continue;
+                };
+                if let Some(owner) = self.owner_bundle(loc) {
+                    if seen.insert(owner.clone()) {
+                        owners.push(owner);
+                    }
+                }
+            }
+            if !owners.is_empty() {
+                out.push((skey.to_string(), owners));
+            }
+        }
+        out
+    }
+
+    /// String address -> `(provider, type_name)` from its first non-bundle location,
+    /// matching Python `_address_provider_type`.
+    pub fn address_provider_types(&self) -> HashMap<String, (Option<String>, Option<String>)> {
+        let mut out = HashMap::new();
+        for (key, loc_offs) in self.resources_last_wins() {
+            let Some(skey) = key.as_str() else {
+                continue;
+            };
+            for &lo in loc_offs {
+                let Some(loc) = self.locations.get(&lo) else {
+                    continue;
+                };
+                if !loc.is_bundle() {
+                    out.insert(
+                        skey.to_string(),
+                        (loc.provider.clone(), loc.type_name.clone()),
+                    );
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Non-bundle asset locations: `(internal_id, type_name, owner_bundle)` for
+    /// first-seen non-empty `internal_id` with a non-empty owner bundle, matching
+    /// Python `Catalog.asset_locations()`.
+    pub fn asset_locations(&self) -> Vec<(String, Option<String>, String)> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for (_, loc_offs) in self.resources_last_wins() {
+            for &lo in loc_offs {
+                let Some(loc) = self.locations.get(&lo) else {
+                    continue;
+                };
+                if loc.is_bundle() {
+                    continue;
+                }
+                let Some(iid) = loc.internal_id.as_deref() else {
+                    continue;
+                };
+                if iid.is_empty() || seen.contains(iid) {
+                    continue;
+                }
+                if let Some(owner) = self.dependency_bundle_files(loc).into_iter().next() {
+                    seen.insert(iid.to_string());
+                    out.push((iid.to_string(), loc.type_name.clone(), owner));
+                }
+            }
+        }
+        out
     }
 
     /// Extract unique catalog bundles keyed by on-disk bundle filename (deterministic offset order).
@@ -294,7 +625,7 @@ impl Catalog {
         let mut addrs = Vec::new();
         let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
-        for (key, loc_offs) in &self.key_entries {
+        for (key, loc_offs) in self.resources_last_wins() {
             let skey = key.to_index_key();
             for (ord, lo) in loc_offs.iter().enumerate() {
                 let Some(loc) = self.locations.get(lo) else {
@@ -333,15 +664,9 @@ impl Catalog {
     /// Map `owner_bundle_file -> Vec<address_key>` for routing discrepancy checks against `Sound/`.
     pub fn bundle_to_addresses(&self) -> HashMap<String, Vec<String>> {
         let mut out: HashMap<String, Vec<String>> = HashMap::new();
-        for (key, loc_offs) in &self.key_entries {
-            let Some(skey) = key.as_str() else { continue };
-            for lo in loc_offs {
-                let Some(loc) = self.locations.get(lo) else {
-                    continue;
-                };
-                if let Some(owner) = self.owner_bundle(loc) {
-                    out.entry(owner).or_default().push(skey.to_string());
-                }
+        for (skey, owners) in self.address_owner_bundles() {
+            for owner in owners {
+                out.entry(owner).or_default().push(skey.clone());
             }
         }
         out
@@ -523,13 +848,15 @@ impl<'a> Reader<'a> {
         match m.as_str() {
             MATCH_STR => {
                 if default {
-                    return Ok(CatalogKey::Str(String::new()));
+                    return Ok(CatalogKey::Null);
                 }
                 let s_off = self.u32(obj_off as usize)?;
                 let sep_u16 = self.u16(obj_off as usize + 4)?;
                 let sep = char::from_u32(sep_u16 as u32).unwrap_or('\0');
-                let s = self.read_encoded_string(s_off, sep)?.unwrap_or_default();
-                Ok(CatalogKey::Str(s))
+                match self.read_encoded_string(s_off, sep)? {
+                    Some(s) => Ok(CatalogKey::Str(s)),
+                    None => Ok(CatalogKey::Null),
+                }
             }
             MATCH_INT => Ok(CatalogKey::Int(if default {
                 0
@@ -548,13 +875,13 @@ impl<'a> Reader<'a> {
                 if default {
                     return Ok(CatalogKey::Null);
                 }
-                let hb = self.slice(obj_off as usize, 16)?;
-                let mut hex = String::with_capacity(32);
-                for b in hb {
-                    use std::fmt::Write;
-                    let _ = write!(&mut hex, "{b:02x}");
-                }
-                Ok(CatalogKey::Hash(hex))
+                let base = obj_off as usize;
+                Ok(CatalogKey::Hash128([
+                    self.u32(base)?,
+                    self.u32(base + 4)?,
+                    self.u32(base + 8)?,
+                    self.u32(base + 12)?,
+                ]))
             }
             MATCH_ABRO => Ok(CatalogKey::Null),
             other => Err(AssetError::unsupported(format!(
