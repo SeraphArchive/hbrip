@@ -1,0 +1,28 @@
+[project]
+name = "hbrip-unitypy-worker"
+version = "0.1.0"
+description = "Optional UnityPy decoding worker component for hbrip"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+  "UnityPy==1.25.0", "Pillow", "texture2ddecoder", "etcpak", "astc-encoder-py",
+  "lz4", "pycryptodome", "brotli",
+]
+[project.optional-dependencies]
+dev = ["pytest", "pyinstaller"]
+[project.urls]
+Repository = "https://github.com/SeraphArchive/hbrip"
+Issues = "https://github.com/SeraphArchive/hbrip/issues"
+[project.scripts]
+hbrip-unitypy-worker = "hbrip_worker.worker_entry:main"
+[build-system]
+requires = ["hatchling==1.32.3"]
+build-backend = "hatchling.build"
+[tool.hatch.build.targets.wheel]
+packages = ["hbrip_worker"]
+[tool.hatch.build.targets.sdist]
+include = ["/hbrip_worker", "/hbrip-worker.spec", "/pyproject.toml", "/uv.lock"]
+exclude = ["**/__pycache__", "**/*.py[cod]"]
+[tool.pytest.ini_options]
+testpaths = ["../tests"]
+pythonpath = ["..", "."]

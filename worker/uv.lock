@@ -184,7 +184,7 @@ wheels = [
 ]
 
 [[package]]
-name = "hbrip"
+name = "hbrip-unitypy-worker"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [

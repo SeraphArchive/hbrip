@@ -1,5 +1,5 @@
 import struct
-from hbrip.dds import build_dds, UNITY_TO_DXGI
+from hbrip_worker.dds import build_dds, UNITY_TO_DXGI
 
 
 def test_build_dds_bc6h():
@@ -14,7 +14,7 @@ def test_build_dds_bc6h():
 
 
 from texture2ddecoder import decode_bc1, decode_bc3, decode_bc4, decode_bc5
-from hbrip.dds import flip_bc_vertical, mip0_size
+from hbrip_worker.dds import flip_bc_vertical, mip0_size
 
 
 def _vflip_rgba(buf, w, h):

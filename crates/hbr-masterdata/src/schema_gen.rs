@@ -1003,8 +1003,7 @@ public class Extra { public readonly int Val; }\n";
         let schema_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
-            .join("..")
-            .join("hbrip")
+            .join("schemas")
             .join("masterbin_schema.json");
         if !schema_path.is_file() {
             return;

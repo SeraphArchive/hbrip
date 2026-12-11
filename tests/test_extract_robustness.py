@@ -1,8 +1,8 @@
 import os
 import pathlib
 import pytest
-from hbrip.exporters import supported_types
-from hbrip.extract import _temp_path
+from hbrip_worker.exporters import supported_types
+from hbrip_worker.extract import _temp_path
 from tests.conftest import export_bundle_via_worker
 
 
@@ -25,7 +25,7 @@ def test_replace_with_retry_recovers_transient_winerror(monkeypatch, tmp_path):
     """``os.replace`` transiently failing with WinError 5/32 (Defender/Search-indexer
     holding a brief lock on a just-written file) must be retried, not surfaced as a
     skipped asset."""
-    import hbrip.extract as ex
+    import hbrip_worker.extract as ex
     real = os.replace
     calls = {"n": 0}
 
@@ -47,7 +47,7 @@ def test_replace_with_retry_recovers_transient_winerror(monkeypatch, tmp_path):
 def test_replace_with_retry_reraises_non_transient(monkeypatch, tmp_path):
     """A non-transient OSError (e.g. ENOENT/winerror 3) is surfaced immediately so
     the retry loop can't mask a real bug as a slow hang."""
-    import hbrip.extract as ex
+    import hbrip_worker.extract as ex
 
     def boom(src, dst):
         e = OSError("nope"); e.winerror = 3

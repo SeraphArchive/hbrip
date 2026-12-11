@@ -10,7 +10,7 @@ from Crypto.Protocol.KDF import PBKDF2
 from Crypto.Util.Padding import pad
 import pytest
 
-from hbrip import masterbin
+from hbrip_worker import masterbin
 
 
 def _encrypt(payload, key):

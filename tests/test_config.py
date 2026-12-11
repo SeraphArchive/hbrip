@@ -1,5 +1,5 @@
 import os
-from hbrip import config
+from hbrip_worker import config
 
 
 def test_fallback_version_set():

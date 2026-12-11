@@ -3,36 +3,34 @@
 import os
 from PyInstaller.utils.hooks import collect_all, collect_dynamic_libs
 
-WORKER_HBRIP_MODULES = [
-    'hbrip',
-    'hbrip.config',
-    'hbrip.dds',
-    'hbrip.extract',
-    'hbrip.gltf',
-    'hbrip.jsonutil',
-    'hbrip.lua',
-    'hbrip.luadeobf',
-    'hbrip.masterbin',
-    'hbrip.naming',
-    'hbrip.utf',
-    'hbrip.exporters',
-    'hbrip.exporters.font',
-    'hbrip.exporters.gameobject',
-    'hbrip.exporters.mesh',
-    'hbrip.exporters.mono',
-    'hbrip.exporters.structdata',
-    'hbrip.exporters.subassets',
-    'hbrip.exporters.text',
-    'hbrip.exporters.texture',
-    'backends',
-    'backends.unitypy',
-    'backends.unitypy.worker',
-    'backends.unitypy.worker_entry',
+WORKER_MODULES = [
+    'hbrip_worker',
+    'hbrip_worker.config',
+    'hbrip_worker.dds',
+    'hbrip_worker.extract',
+    'hbrip_worker.gltf',
+    'hbrip_worker.jsonutil',
+    'hbrip_worker.lua',
+    'hbrip_worker.luadeobf',
+    'hbrip_worker.masterbin',
+    'hbrip_worker.naming',
+    'hbrip_worker.utf',
+    'hbrip_worker.worker',
+    'hbrip_worker.worker_entry',
+    'hbrip_worker.exporters',
+    'hbrip_worker.exporters.font',
+    'hbrip_worker.exporters.gameobject',
+    'hbrip_worker.exporters.mesh',
+    'hbrip_worker.exporters.mono',
+    'hbrip_worker.exporters.structdata',
+    'hbrip_worker.exporters.subassets',
+    'hbrip_worker.exporters.text',
+    'hbrip_worker.exporters.texture',
 ]
 
 datas = []
 binaries = []
-hiddenimports = list(WORKER_HBRIP_MODULES)
+hiddenimports = list(WORKER_MODULES)
 binaries += collect_dynamic_libs('texture2ddecoder')
 binaries += collect_dynamic_libs('etcpak')
 binaries += collect_dynamic_libs('astc_encoder')
@@ -47,12 +45,12 @@ tmp_ret = collect_all(
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('archspec', include_py_files=False)
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-datas += [('hbrip/masterbin_schema.json', 'hbrip')]
+datas += [('../schemas/masterbin_schema.json', 'hbrip_worker')]
 binaries += collect_dynamic_libs('brotli')
 hiddenimports += ['brotli', '_brotli']
 
 a = Analysis(
-    ['backends/unitypy/worker_entry.py'],
+    ['hbrip_worker/worker_entry.py'],
     pathex=['.'],
     binaries=binaries,
     datas=datas,

@@ -2121,17 +2121,17 @@ impl AssetCore {
         let cfg = self.snapshot_config();
         let mut cands = vec![cfg.storage.components_dir.join("masterbin_schema.json")];
         if let Ok(cwd) = std::env::current_dir() {
-            cands.push(cwd.join("hbrip").join("masterbin_schema.json"));
+            cands.push(cwd.join("schemas").join("masterbin_schema.json"));
             cands.push(cwd.join("masterbin_schema.json"));
             if let Some(p) = cwd.parent() {
-                cands.push(p.join("hbrip").join("masterbin_schema.json"));
+                cands.push(p.join("schemas").join("masterbin_schema.json"));
             }
         }
         if let Ok(exe) = std::env::current_exe() {
             let mut cur = exe.parent().map(Path::to_path_buf);
             for _ in 0..6 {
                 if let Some(d) = cur {
-                    cands.push(d.join("hbrip").join("masterbin_schema.json"));
+                    cands.push(d.join("schemas").join("masterbin_schema.json"));
                     cands.push(d.join("masterbin_schema.json"));
                     cur = d.parent().map(Path::to_path_buf);
                 }

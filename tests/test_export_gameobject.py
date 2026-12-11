@@ -1,6 +1,6 @@
 import json
-from hbrip import config  # noqa
-from hbrip.exporters import get_exporter
+from hbrip_worker import config  # noqa
+from hbrip_worker.exporters import get_exporter
 from tests.test_export_mesh import _find
 def test_gameobject_hierarchy(tmp_path):
     o = _find("GameObject", "census", "bsmp")

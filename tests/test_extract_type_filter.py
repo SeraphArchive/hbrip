@@ -9,7 +9,7 @@ components standalone in that case.
 """
 import json
 import UnityPy  # noqa
-from hbrip import config  # noqa
+from hbrip_worker import config  # noqa
 from tests.conftest import export_bundle_via_worker
 
 

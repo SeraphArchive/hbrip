@@ -12,7 +12,7 @@ Usage:
     python tools/gen_masterbin_schema.py <DummyDll FlatbufferNative dir> [out.json]
 
 e.g. python tools/gen_masterbin_schema.py \
-        <MasterData FlatbufferNative dir> hbrip/masterbin_schema.json
+        <MasterData FlatbufferNative dir> schemas/masterbin_schema.json
     Supply your own decompiled MasterData assembly stubs as the input directory.
 """
 from __future__ import annotations

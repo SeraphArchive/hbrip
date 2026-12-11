@@ -64,6 +64,7 @@ def sha256_file(path: Path) -> str:
 
 _EXCLUDED_NOTICE_DISTS = frozenset({
     "hbrip",
+    "hbrip-unitypy-worker",
     "fmod-toolkit",
     "pyfmodex",
     "zhconv",
@@ -99,10 +100,10 @@ def _worker_runtime_dists() -> list[metadata.Distribution]:
             by_name[_norm_dist_name(raw_name)] = dist
 
     selected: dict[str, metadata.Distribution] = {}
-    hbrip_dist = by_name.get("hbrip")
-    if hbrip_dist is not None:
-        queue = [hbrip_dist]
-        seen = {"hbrip"}
+    root_dist = by_name.get("hbrip-unitypy-worker") or by_name.get("hbrip")
+    if root_dist is not None:
+        queue = [root_dist]
+        seen = {_norm_dist_name(root_dist.metadata["Name"])}
         while queue:
             cur = queue.pop(0)
             for req in cur.requires or []:
@@ -179,7 +180,6 @@ def collect_rust_notices(stage: Path):
     )
     cmd = [
         "cargo", "metadata", "--format-version", "1", "--locked", "--offline",
-        "--manifest-path", "rust/Cargo.toml",
     ]
     if host_triple:
         cmd.extend(["--filter-platform", host_triple])
@@ -227,8 +227,8 @@ def collect_rust_notices(stage: Path):
 
 def run_validation():
     """Run Rust tests and release build before pytest so Rust CLI/RPC tests never skip."""
-    run("cargo", "test", "--workspace", "--locked", "--manifest-path", "rust/Cargo.toml")
-    run("cargo", "build", "--release", "--locked", "--manifest-path", "rust/Cargo.toml")
+    run("cargo", "test", "--workspace", "--locked")
+    run("cargo", "build", "--release", "--locked")
     run(sys.executable, "-m", "pytest", "-q", "-ra")
 
 
@@ -288,7 +288,7 @@ def check_frozen_paths(
     executable: Path,
     *,
     entry_name: str = "worker_entry",
-    own_prefixes: tuple[str, ...] = ("hbrip", "backends"),
+    own_prefixes: tuple[str, ...] = ("hbrip_worker",),
 ):
     from PyInstaller.archive.readers import CArchiveReader
 
@@ -376,14 +376,13 @@ def build_rust_core_package(version: str, destination: Path, platform_tag: str, 
     cargo_env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(parts)
     run(
         "cargo", "build", "--release", "--locked",
-        "--manifest-path", "rust/Cargo.toml",
         "--bin", "hbrip", "--bin", "hbr-unity-meta",
         env=cargo_env,
     )
     hbrip_name = f"hbrip{exe_suffix}"
     meta_name = f"hbr-unity-meta{exe_suffix}"
-    hbrip_exe = ROOT / "rust" / "target" / "release" / hbrip_name
-    meta_exe = ROOT / "rust" / "target" / "release" / meta_name
+    hbrip_exe = ROOT / "target" / "release" / hbrip_name
+    meta_exe = ROOT / "target" / "release" / meta_name
 
     archive = destination / f"hbrip-{version}-{platform_tag}-core.zip"
     with tempfile.TemporaryDirectory(prefix="hbrip-core-pkg-") as temp:
@@ -392,7 +391,7 @@ def build_rust_core_package(version: str, destination: Path, platform_tag: str, 
             shutil.copyfile(ROOT / name, stage / name)
         shutil.copy2(hbrip_exe, stage / hbrip_name)
         shutil.copy2(meta_exe, stage / meta_name)
-        shutil.copyfile(ROOT / "hbrip" / "masterbin_schema.json", stage / "masterbin_schema.json")
+        shutil.copyfile(ROOT / "schemas" / "masterbin_schema.json", stage / "masterbin_schema.json")
         collect_rust_notices(stage)
         smoke_rust_core(stage / hbrip_name, cwd=stage)
         subprocess.run(
@@ -415,12 +414,23 @@ def build_worker_component_package(
     platform_tag: str,
     exe_suffix: str,
 ) -> Path:
-    run(sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", *upx_args, "hbrip-worker.spec", env=build_env)
+    subprocess.run(
+        [
+            sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
+            "--distpath", str(ROOT / "dist"),
+            "--workpath", str(ROOT / "build" / "worker"),
+            *upx_args,
+            "hbrip-worker.spec",
+        ],
+        cwd=ROOT / "worker",
+        env=build_env,
+        check=True,
+    )
     worker_dir = ROOT / "dist" / "hbrip-unitypy-worker"
     worker_name = f"hbrip-unitypy-worker{exe_suffix}"
     worker_exe = worker_dir / worker_name
     smoke_worker_dir(worker_exe)
-    check_frozen_paths(worker_exe, entry_name="worker_entry", own_prefixes=("hbrip", "backends"))
+    check_frozen_paths(worker_exe, entry_name="worker_entry", own_prefixes=("hbrip_worker",))
 
     archive = destination / f"hbrip-worker-unitypy-{version}-{platform_tag}.zip"
     with tempfile.TemporaryDirectory(prefix="hbrip-worker-pkg-") as temp:
@@ -464,17 +474,20 @@ def main():
             f"Warning: official release packages target windows-x64; building for {platform_tag}.",
             file=sys.stderr,
         )
-    version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-    rust_version = tomllib.loads((ROOT / "rust" / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
-    import hbrip as _hbrip_mod
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+    worker_version = tomllib.loads((ROOT / "worker" / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    worker_dir_str = str(ROOT / "worker")
+    if worker_dir_str not in sys.path:
+        sys.path.insert(0, worker_dir_str)
+    import hbrip_worker as _worker_mod
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:[A-Za-z0-9.-]*)", version):
         parser.error("Unsafe package version")
-    if rust_version != version:
-        parser.error(f"rust/Cargo.toml workspace version ({rust_version}) does not match pyproject.toml ({version})")
-    if _hbrip_mod.__version__ != version:
-        parser.error(f"hbrip.__version__ ({_hbrip_mod.__version__}) does not match pyproject.toml ({version})")
+    if worker_version != version:
+        parser.error(f"worker/pyproject.toml version ({worker_version}) does not match Cargo.toml ({version})")
+    if _worker_mod.__version__ != version:
+        parser.error(f"hbrip_worker.__version__ ({_worker_mod.__version__}) does not match Cargo.toml ({version})")
     if args.version is not None and args.version != version:
-        parser.error("Release version does not match pyproject.toml")
+        parser.error("Release version does not match Cargo.toml")
     upx_args = []
     if args.upx_dir is not None:
         upx_bin = f"upx{exe_suffix}"

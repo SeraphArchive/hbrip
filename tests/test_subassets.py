@@ -1,8 +1,8 @@
 import json
 import os
-from hbrip.naming import Hierarchy
-from hbrip.jsonutil import to_jsonable
-from hbrip.exporters.subassets import subasset_entry, map_path, write_map
+from hbrip_worker.naming import Hierarchy
+from hbrip_worker.jsonutil import to_jsonable
+from hbrip_worker.exporters.subassets import subasset_entry, map_path, write_map
 
 
 class _File:

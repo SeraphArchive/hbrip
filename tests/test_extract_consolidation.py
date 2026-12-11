@@ -4,8 +4,8 @@ instead of one file per node (the old behavior produced ~one file per GameObject
 and per MonoBehaviour, flooding _unnamed with millions of files)."""
 import json
 import UnityPy
-from hbrip import config  # noqa
-from hbrip.exporters import supported_types
+from hbrip_worker import config  # noqa
+from hbrip_worker.exporters import supported_types
 from tests.conftest import export_bundle_via_worker
 
 

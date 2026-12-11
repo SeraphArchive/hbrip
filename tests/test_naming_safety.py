@@ -11,7 +11,7 @@ These pin the fixes for the crash categories observed in a real run's
     ``os.replace`` onto the SAME ``_unnamed/<type>/<name>`` path (per-bundle
     dedupe can't see across workers).
 """
-from hbrip.naming import Hierarchy, output_path_for
+from hbrip_worker.naming import Hierarchy, output_path_for
 
 
 def _pptr(pid, fid=0):

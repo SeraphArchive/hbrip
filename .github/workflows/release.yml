@@ -35,14 +35,14 @@ jobs:
       - name: Set up UPX
         id: upx
         uses: ./.github/actions/setup-upx
-      - name: Install locked dependencies
-        run: uv sync --locked --extra dev
+      - name: Install locked worker dependencies
+        run: uv sync --project worker --locked --extra dev
       - name: Build, test and package release
         env:
           UPX_DIR: ${{ steps.upx.outputs.directory }}
         run: |
           $version = $env:RELEASE_TAG -replace '^hbrip-v', ''
-          uv run --locked python build.py --mode split --version $version --upx-dir "$env:UPX_DIR"
+          uv run --project worker --locked python build.py --mode split --version $version --upx-dir "$env:UPX_DIR"
           if ($LASTEXITCODE -ne 0) { throw 'Release validation or packaging failed.' }
       - name: Attach assets to published release
         env:

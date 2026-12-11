@@ -6,11 +6,11 @@ Public repository: [SeraphArchive/hbrip](https://github.com/SeraphArchive/hbrip)
 The README stays minimal; design and maintenance information lives in this folder.
 
 `ci.yml` runs on branch pushes, pull requests and manual dispatch. It installs the
-committed dependency resolution using uv 0.11.2, sets up the stable Rust toolchain
-(`dtolnay/rust-toolchain@stable`), checks public files, runs
-`cargo test --workspace --locked` and `cargo build --release --locked` under
-`rust/`, runs the data-free pytest suite (including Rust CLI/RPC/interop tests),
-and builds wheel/sdist on Linux and Windows with Python 3.11/3.14. After those
+committed worker dependency resolution (`worker/uv.lock`) using uv 0.11.2, sets up
+the stable Rust toolchain (`dtolnay/rust-toolchain@stable`), checks public files,
+runs `cargo test --workspace --locked` and `cargo build --release --locked` at the
+repository root, runs the data-free pytest suite (including Rust CLI/RPC/interop
+tests), and builds the worker wheel/sdist on Linux and Windows with Python 3.11/3.14. After those
 jobs pass, Windows x64 packaging runs `build.py --mode split` to build, smoke-test
 and scan both the native Rust core archive and the onedir UnityPy worker component
 and uploads all ZIP/checksum artifacts for 14 days.
@@ -20,7 +20,7 @@ CI has read-only repository permissions and does not publish GitHub Releases.
 Tag pushes and release publication do not trigger this CI workflow.
 `release.yml` runs when a Release with a `hbrip-v` tag is published, checks out
 that tag, sets up Rust stable, Python 3.14, uv and UPX, validates its version
-against `pyproject.toml`, runs `build.py --mode split`, and uploads all four
+against `Cargo.toml`, runs `build.py --mode split`, and uploads all four
 split Windows x64 release assets (`hbrip-<version>-windows-x64-core.zip`,
 `hbrip-worker-unitypy-<version>-windows-x64.zip` and both `.sha256` checksum
 files) to that same Release. For example, version `0.1.0` uses tag `hbrip-v0.1.0`.
@@ -35,12 +35,12 @@ UPX setup action; adding the workflow only to a different branch is insufficient
 On Windows x64 with Rust (stable), Python 3.14 and uv:
 
 ```sh
-uv sync --locked --extra dev
-uv run --locked python build.py
+uv sync --project worker --locked --extra dev
+uv run --project worker --locked python build.py
 ```
 
-The package version comes from `pyproject.toml`. Keep `hbrip.__version__`,
-`rust/Cargo.toml` (`[workspace.package].version`), and the version smoke
+The package version comes from root `Cargo.toml` (`[workspace.package].version`).
+Keep `worker/pyproject.toml`, `hbrip_worker.__version__`, and the version smoke
 assertion aligned when changing it (validated automatically by `build.py`).
 `--skip-tests` exists for local packaging iteration; release candidates must
 pass the full default suite.
@@ -81,7 +81,7 @@ dist/releases/hbrip-worker-unitypy-<version>-windows-x64.zip.sha256
 The core archive contains the native Rust `hbrip.exe` and `hbr-unity-meta.exe`
 binaries, MasterBin schema, third-party crate license notices under `licenses/`,
 README and LICENSE. The optional worker archive is a directory-based PyInstaller
-distribution (`hbrip-worker.spec`) with runtime upstream notices and a
+distribution (`worker/hbrip-worker.spec`) with runtime upstream notices and a
 `component.json` SHA-256 manifest that can be installed offline with
 `hbrip components install <archive>`.
 
@@ -107,12 +107,13 @@ source-file selection when Git metadata is absent.
 secrets, captures, game files, extracted data, private tools and agent session state
 local. Ignore rules do not remove files already tracked: inspect `git ls-files`
 as well as `git status --short` before exporting a fresh repository. Keep the
-maintained worker spec (`hbrip-worker.spec`), lock files (`uv.lock`,
-`rust/Cargo.lock`), public schema generators and catalog probe included.
+maintained worker spec (`worker/hbrip-worker.spec`), lock files (`Cargo.lock`,
+`worker/uv.lock`), shared schema (`schemas/masterbin_schema.json`), public schema
+generators and catalog probe included.
 
 Binary packages (`core` and `worker`) are staged from an
 allowlist, scanned for this build's repository and Python environment paths,
-and accompanied by a SHA-256 checksum. Embedded `hbrip` and `backends` bytecode,
+and accompanied by a SHA-256 checksum. Embedded `hbrip_worker` bytecode,
 including nested functions and the entry point, is also checked for absolute
 source filenames. Compiled
 third-party libraries can carry their upstream build paths; package validation

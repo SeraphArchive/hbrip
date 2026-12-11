@@ -5,8 +5,8 @@ and per component (5.6M).
 Drives the traversal helpers on Hierarchy and the recursive exporter.
 """
 import json
-from hbrip.naming import Hierarchy
-from hbrip.exporters.gameobject import export_hierarchy
+from hbrip_worker.naming import Hierarchy
+from hbrip_worker.exporters.gameobject import export_hierarchy
 
 
 def _pptr(pid, fid=0):

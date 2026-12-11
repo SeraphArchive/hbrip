@@ -1,4 +1,4 @@
-from hbrip.luadeobf import deobfuscate
+from hbrip_worker.luadeobf import deobfuscate
 
 SRC = '''ROUTINE()
 local o=Adv.characterAsync("AMizuhara")

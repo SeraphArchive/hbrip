@@ -1,9 +1,9 @@
 import UnityPy
-from hbrip import config  # noqa
-from hbrip import lua
-from hbrip.exporters import get_exporter
-from hbrip.naming import output_path_for
-from hbrip import exporters
+from hbrip_worker import config  # noqa
+from hbrip_worker import lua
+from hbrip_worker.exporters import get_exporter
+from hbrip_worker.naming import output_path_for
+from hbrip_worker import exporters
 from tests.conftest import export_bundle_via_worker
 
 
@@ -61,7 +61,7 @@ def test_luatolocalize_bin_decoded_to_json(samples, tmp_path):
     (LuaToLocalizeTableList), NOT XLua scripts. They must decode to <name>.json
     with {label,text} rows, not be written out still-encrypted (as .lua)."""
     import os, json, pytest
-    from hbrip.extract import _temp_path, _textasset_dst
+    from hbrip_worker.extract import _temp_path, _textasset_dst
 
     sample = samples / "luatolocalize_work" / "MC04_01_01_01_zhTW.lua"
     if not sample.exists():
@@ -107,8 +107,8 @@ def test_excel_masterbin_pipeline_to_json(tmp_path):
     (the ".bytes"->".lua" rename + ".part" temp) and land as <name>.json equal to
     a direct decode — not as .bin or an orphaned <name>.part.json."""
     import os, json, pathlib
-    from hbrip import masterbin
-    from hbrip.extract import _temp_path, _textasset_dst
+    from hbrip_worker import masterbin
+    from hbrip_worker.extract import _temp_path, _textasset_dst
 
     name = "MasterOctopusHuntingEnemy"
     from tests.inputs import fixture_file
@@ -145,7 +145,7 @@ def test_non_lua_bytes_kept_raw_not_dot_lua(tmp_path):
     NOT an XLua script. It must be written raw under its real extension
     (`Foo.vfxb`), never renamed to `.lua` with the binary payload intact."""
     import os
-    from hbrip.extract import _temp_path, _textasset_dst
+    from hbrip_worker.extract import _temp_path, _textasset_dst
 
     payload = bytes(range(256)) * 4  # binary, not base64, not text
 

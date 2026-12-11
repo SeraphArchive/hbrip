@@ -19,12 +19,12 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 def _hbrip_exe() -> pathlib.Path:
     suffix = ".exe" if sys.platform == "win32" else ""
     for cand in (
-        ROOT / "rust" / "target" / "release" / f"hbrip{suffix}",
-        ROOT / "rust" / "target" / "debug" / f"hbrip{suffix}",
+        ROOT / "target" / "release" / f"hbrip{suffix}",
+        ROOT / "target" / "debug" / f"hbrip{suffix}",
     ):
         if cand.is_file():
             return cand
-    pytest.skip("Rust hbrip binary not built; run `cargo build --release --manifest-path rust/Cargo.toml`")
+    pytest.skip("Rust hbrip binary not built; run `cargo build --release`")
 
 
 def _run(*args: str, cwd: pathlib.Path | None = None, env: dict | None = None):

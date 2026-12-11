@@ -42,8 +42,17 @@ _FORBIDDEN_WORKER_MODULES = (
 
 def run_worker_self_check() -> int:
     """Verify bundled UnityPy/native decoders and MasterBin schema without loading removed legacy modules."""
-    from backends.unitypy import worker as _worker  # noqa: F401
-    from hbrip import config, exporters, extract, lua, luadeobf, masterbin, naming, utf  # noqa: F401
+    from hbrip_worker import (  # noqa: F401
+        config,
+        exporters,
+        extract,
+        lua,
+        luadeobf,
+        masterbin,
+        naming,
+        utf,
+        worker as _worker,
+    )
     from UnityPy.export import Texture2DConverter  # noqa: F401
     from PIL import Image
     import astc_encoder  # noqa: F401
@@ -66,7 +75,7 @@ def main() -> int:
     multiprocessing.freeze_support()
     if len(sys.argv) > 1 and sys.argv[1] == "--self-check":
         return run_worker_self_check()
-    from backends.unitypy.worker import main as worker_main
+    from hbrip_worker.worker import main as worker_main
     return worker_main()
 
 

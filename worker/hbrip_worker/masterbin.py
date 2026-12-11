@@ -44,12 +44,22 @@ _INNER_KEY = bytes.fromhex("9ad424d05af242ac42a962ec978223ad447241b940c7123fe556
 _OUTER_PW = hashlib.sha256(_OUTER_KEY).digest()
 _INNER_PW = hashlib.sha256(_INNER_KEY).digest()
 
-_SCHEMA_PATH = pathlib.Path(__file__).with_name("masterbin_schema.json")
+def _resolve_bundled_schema() -> pathlib.Path:
+    beside = pathlib.Path(__file__).with_name("masterbin_schema.json")
+    if beside.is_file():
+        return beside
+    repo_schema = pathlib.Path(__file__).resolve().parents[2] / "schemas" / "masterbin_schema.json"
+    if repo_schema.is_file():
+        return repo_schema
+    return beside
+
+
+_SCHEMA_PATH = _resolve_bundled_schema()
 
 
 def bundled_schema_path() -> pathlib.Path:
-    """The schema shipped beside this module. Callers that pass ``--schema`` must
-    not write here: an installed package keeps the schema it was built with."""
+    """The schema shipped with hbrip (beside the frozen package or under ``schemas/``).
+    Callers that pass ``--schema`` must not write here."""
     return _SCHEMA_PATH
 
 

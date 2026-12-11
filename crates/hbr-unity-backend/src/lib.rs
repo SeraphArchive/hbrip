@@ -220,12 +220,13 @@ impl UnityWorkerClient {
             }
         }
 
-        // 3. Development / source tree layout (`backends/unitypy/worker.py`)
+        // 3. Development / source tree layout (`worker/hbrip_worker/worker.py`)
         let search = default_venv_search_roots();
         for root in &search {
-            let worker_py = root.join("backends").join("unitypy").join("worker.py");
+            let worker_py = root.join("worker").join("hbrip_worker").join("worker.py");
             if worker_py.is_file() {
-                if let Some(py) = discover_python(std::slice::from_ref(root)) {
+                let worker_dir = root.join("worker");
+                if let Some(py) = discover_python(&[worker_dir, root.clone()]) {
                     return Some(WorkerLaunchConfig {
                         program: py,
                         args: vec![worker_py.to_string_lossy().into_owned()],
@@ -917,11 +918,13 @@ pub fn discover_python(roots: &[PathBuf]) -> Option<PathBuf> {
     for root in &search_roots {
         let candidates = if cfg!(windows) {
             vec![
+                root.join("worker").join(".venv").join("Scripts").join("python.exe"),
                 root.join(".venv").join("Scripts").join("python.exe"),
                 root.join("python").join("python.exe"),
             ]
         } else {
             vec![
+                root.join("worker").join(".venv").join("bin").join("python"),
                 root.join(".venv").join("bin").join("python"),
                 root.join("python").join("bin").join("python3"),
             ]

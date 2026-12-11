@@ -19,13 +19,13 @@ import zipfile
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-WORKER_SCRIPT = ROOT / "backends" / "unitypy" / "worker.py"
+WORKER_SCRIPT = ROOT / "worker" / "hbrip_worker" / "worker.py"
 
 
 def _find_rust_hbrip() -> pathlib.Path | None:
     exe = "hbrip.exe" if sys.platform == "win32" else "hbrip"
     for profile in ("release", "debug"):
-        cand = ROOT / "rust" / "target" / profile / exe
+        cand = ROOT / "target" / profile / exe
         if cand.is_file():
             return cand
     return None
@@ -107,7 +107,7 @@ def test_unitypy_worker_handshake_allowlist_and_protocol_mismatch(tmp_path):
 def _require_rust_cli() -> pathlib.Path:
     exe = _find_rust_hbrip()
     if exe is None:
-        pytest.skip("Rust hbrip binary not built (run cargo build --manifest-path rust/Cargo.toml)")
+        pytest.skip("Rust hbrip binary not built (run cargo build)")
     return exe
 
 
@@ -141,7 +141,7 @@ def test_rust_cli_help_fast_and_zero_python(tmp_path):
 
 def test_rust_cli_masterdata_schema_native(tmp_path):
     exe = _require_rust_cli()
-    schema = ROOT / "hbrip" / "masterbin_schema.json"
+    schema = ROOT / "schemas" / "masterbin_schema.json"
     res = subprocess.run(
         [
             str(exe),
@@ -738,7 +738,7 @@ def test_rpc_stdio_full_method_matrix(tmp_path):
         encoding="utf-8",
     )
 
-    schema = ROOT / "hbrip" / "masterbin_schema.json"
+    schema = ROOT / "schemas" / "masterbin_schema.json"
     export_out = tmp_path / "rpc_export"
 
     proc = subprocess.Popen(
@@ -996,7 +996,7 @@ def test_worker_runtime_is_decoupled_from_legacy_modules(tmp_path):
 
     # 1. Worker `--self-check` passes cleanly without importing legacy CLI or index modules
     sc = subprocess.run(
-        [sys.executable, "-m", "backends.unitypy.worker_entry", "--self-check"],
+        [sys.executable, "-m", "hbrip_worker.worker_entry", "--self-check"],
         cwd=repo_root,
         capture_output=True,
         text=True,
@@ -1010,9 +1010,9 @@ def test_worker_runtime_is_decoupled_from_legacy_modules(tmp_path):
     sample.write_bytes(b"not-a-unity-bundle")
     probe_code = (
         "import json, pathlib, sys\n"
-        "from backends.unitypy import worker\n"
-        "from backends.unitypy.worker_entry import _FORBIDDEN_WORKER_MODULES\n"
-        "from hbrip import exporters, extract, lua, luadeobf, masterbin, naming, utf\n"
+        "from hbrip_worker import worker\n"
+        "from hbrip_worker.worker_entry import _FORBIDDEN_WORKER_MODULES\n"
+        "from hbrip_worker import exporters, extract, lua, luadeobf, masterbin, naming, utf\n"
         "guard = worker.PathGuard()\n"
         f"guard.set_roots([{str(tmp_path)!r}])\n"
         "cache = worker.BoundedEnvCache()\n"
@@ -1046,8 +1046,8 @@ def test_worker_export_options_schema_unity_ver_raw_only_glob_and_prune(tmp_path
     """
     import types
     import UnityPy
-    from backends.unitypy import worker
-    from hbrip.exporters import text as text_exporter
+    from hbrip_worker import worker
+    from hbrip_worker.exporters import text as text_exporter
 
     bundle = tmp_path / "fake.bundle"
     bundle.write_bytes(b"UnityFS\x00dummy")

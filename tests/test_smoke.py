@@ -1,3 +1,5 @@
-import hbrip
+import hbrip_worker
+
+
 def test_version():
-    assert hbrip.__version__ == "0.1.0"
+    assert hbrip_worker.__version__ == "0.1.0"

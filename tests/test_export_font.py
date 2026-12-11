@@ -1,6 +1,6 @@
 import pytest
-from hbrip.exporters import get_exporter
-from hbrip.exporters.font import export_font
+from hbrip_worker.exporters import get_exporter
+from hbrip_worker.exporters.font import export_font
 
 
 class _FontData:

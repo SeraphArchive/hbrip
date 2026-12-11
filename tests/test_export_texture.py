@@ -1,8 +1,8 @@
 import UnityPy
 import pathlib
 from tests.inputs import FIXTURES as _FIXTURES
-from hbrip import config  # noqa
-from hbrip.exporters import get_exporter
+from hbrip_worker import config  # noqa
+from hbrip_worker.exporters import get_exporter
 
 
 def test_texture_png(samples, tmp_path):
@@ -18,9 +18,9 @@ def test_texture_png(samples, tmp_path):
 import glob
 import UnityPy
 from PIL import Image
-from hbrip import config  # noqa
-from hbrip.exporters import get_exporter
-from hbrip.extract import _place_outputs
+from hbrip_worker import config  # noqa
+from hbrip_worker.exporters import get_exporter
+from hbrip_worker.extract import _place_outputs
 
 _BASE = str(_FIXTURES)
 
@@ -60,7 +60,7 @@ def test_empty_zero_dim_texture_raises_clean_valueerror(tmp_path):
     stream path against the CWD and raises an opaque ``PermissionError: ...<cwd>``
     that misleadingly looks like a path/permission bug."""
     import pytest
-    from hbrip.exporters import texture
+    from hbrip_worker.exporters import texture
     reached = {"data": False}
 
     class _D:

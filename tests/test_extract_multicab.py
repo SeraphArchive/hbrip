@@ -1,4 +1,4 @@
-from hbrip import exporters
+from hbrip_worker import exporters
 from tests.conftest import export_bundle_via_worker
 
 

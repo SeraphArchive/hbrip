@@ -22,17 +22,17 @@ def public_files():
             ["git", "-c", f"safe.directory={ROOT.as_posix()}", "ls-files", "-z",
              "--cached", "--others", "--exclude-standard"], cwd=ROOT)
         return sorted({ROOT / name.decode("utf-8") for name in raw.split(b"\0") if name})
-    files = [ROOT / name for name in ("README.md", "LICENSE", "AGENTS.md", "pyproject.toml",
-             "uv.lock", "hbrip-worker.spec", "build.py",
-             "check_source.py", ".gitignore")]
-    for name in ("hbrip", "backends", "rust", "docs", "tests", ".github"):
+    files = [ROOT / name for name in ("README.md", "LICENSE", "AGENTS.md", "Cargo.toml",
+             "Cargo.lock", "build.py", "check_source.py", ".gitignore")]
+    for name in ("crates", "schemas", "worker", "docs", "tests", ".github"):
         base = ROOT / name
         if not base.exists():
             continue
         files.extend(p for p in base.rglob("*") if p.is_file()
                      and "__pycache__" not in p.parts
+                     and ".venv" not in p.parts
                      and p.suffix not in {".pyc", ".pyo", ".pyd"}
-                     and not (name == "rust" and "target" in p.relative_to(base).parts)
+                     and not (name == "worker" and ("build" in p.relative_to(base).parts or "dist" in p.relative_to(base).parts))
                      and ("fixtures" not in p.parts or p.name == "README.md"))
     files.extend(ROOT / "tools" / name for name in (
         "gen_masterbin_schema.py", "gen_schema_from_dumpcs.py", "probe_catalog.py"))

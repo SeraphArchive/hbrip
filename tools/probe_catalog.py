@@ -18,15 +18,15 @@ def _find_hbrip() -> str:
     root = pathlib.Path(__file__).resolve().parents[1]
     suffix = ".exe" if sys.platform == "win32" else ""
     for cand in (
-        root / "rust" / "target" / "release" / f"hbrip{suffix}",
-        root / "rust" / "target" / "debug" / f"hbrip{suffix}",
+        root / "target" / "release" / f"hbrip{suffix}",
+        root / "target" / "debug" / f"hbrip{suffix}",
     ):
         if cand.is_file():
             return str(cand)
     found = shutil.which("hbrip")
     if found:
         return found
-    raise SystemExit("hbrip binary not found; run `cargo build --release --manifest-path rust/Cargo.toml`")
+    raise SystemExit("hbrip binary not found; run `cargo build --release`")
 
 
 def main() -> None:

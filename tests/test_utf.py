@@ -1,6 +1,6 @@
 from tests.inputs import FIXTURES as _FIXTURES
 import pathlib, pytest
-from hbrip.utf import UTF
+from hbrip_worker.utf import UTF
 ACB = _FIXTURES / "acb_work" / "VP_INatsume_Duel.acb"
 def test_parse_acb_streamawbhash():
     if not ACB.exists(): pytest.skip("validated ACB fixture missing")

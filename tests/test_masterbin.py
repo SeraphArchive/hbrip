@@ -1,6 +1,6 @@
 import json, os, pathlib
 import pytest
-from hbrip import masterbin
+from hbrip_worker import masterbin
 
 _MB = pathlib.Path(os.environ.get("HBRIP_TEST_FIXTURES", pathlib.Path(__file__).parent / "fixtures")) / "masterbin"
 
@@ -163,7 +163,7 @@ def _find_masterbin(samples):
 
 def test_masterbin_extracts_to_json(samples, tmp_path):
     pytest.importorskip("UnityPy")
-    from hbrip.exporters import supported_types
+    from hbrip_worker.exporters import supported_types
     from tests.conftest import export_bundle_via_worker
     found = _find_masterbin(samples)
     if not found:

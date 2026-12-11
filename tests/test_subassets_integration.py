@@ -2,8 +2,8 @@
 _unnamed/subassets/<cab>.json map instead of one file each."""
 import json
 import UnityPy  # noqa
-from hbrip import config  # noqa
-from hbrip.exporters import supported_types
+from hbrip_worker import config  # noqa
+from hbrip_worker.exporters import supported_types
 from tests.conftest import export_bundle_via_worker
 
 

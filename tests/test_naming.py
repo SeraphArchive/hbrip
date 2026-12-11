@@ -1,4 +1,4 @@
-from hbrip.naming import output_path_for
+from hbrip_worker.naming import output_path_for
 
 
 class FakeObj:
@@ -24,7 +24,7 @@ def test_unnamed(tmp_path):
 
 
 def test_dedupe(tmp_path):
-    from hbrip.naming import dedupe
+    from hbrip_worker.naming import dedupe
     used = set()
     a = dedupe(tmp_path/"Assets"/"x.png", used, 5)
     b = dedupe(tmp_path/"Assets"/"x.png", used, 9)   # same path, different asset

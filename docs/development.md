@@ -5,12 +5,12 @@
 Use Rust (stable), Python 3.11+ and uv. From the repository root:
 
 ```sh
-uv sync --locked --extra dev
-cargo test --workspace --locked --manifest-path rust/Cargo.toml
-cargo build --release --locked --manifest-path rust/Cargo.toml
-./rust/target/release/hbrip --help
-uv run --locked pytest -q -ra
-python check_source.py
+cargo test --workspace --locked
+cargo build --release --locked
+./target/release/hbrip --help
+uv sync --project worker --locked --extra dev
+uv run --project worker --locked pytest -q -ra
+uv run --project worker --locked python check_source.py
 git diff --check
 ```
 
@@ -21,11 +21,11 @@ CDN and end-to-end parity tests in `tests/test_asset_core.py` and
 CI covers Python 3.11 and 3.14 with Rust stable on Linux and Windows. Frozen
 executable packaging targets Windows x64 with Python 3.14. The Python API and
 native texture dependencies must work together; changing the UnityPy version
-needs exporter and frozen-build verification. Both `uv.lock` and `rust/Cargo.lock`
+needs exporter and frozen-build verification. Both `Cargo.lock` and `worker/uv.lock`
 are committed. Update them deliberately when changing dependency constraints;
 `--locked` rejects stale resolution.
 
-The root PyInstaller spec `hbrip-worker.spec` (onedir UnityPy worker component
+The PyInstaller spec `worker/hbrip-worker.spec` (onedir UnityPy worker component
 for split releases) is a maintained build input and must remain tracked. Local media tools belong under ignored
 `tools/vgmstream` and `tools/ffmpeg` directories, beside the executable, or on
 PATH. For advanced media commands, explicit tool arguments are also available.
@@ -35,7 +35,7 @@ Assets-only commands need neither.
 `tools/` uses a publication allowlist: the two schema generators and the catalog
 probe are source files. Downloaded media binaries, private extraction probes and
 tool caches stay ignored. For a fresh dump, regenerate explicitly with
-`python tools/gen_schema_from_dumpcs.py path/to/dump.cs hbrip/masterbin_schema.json`.
+`python tools/gen_schema_from_dumpcs.py path/to/dump.cs schemas/masterbin_schema.json`.
 The same algorithm is built into the native Rust executable as
 `hbrip advanced masterbin-schema --dump path/to/dump.cs --out schema.json`, which
 runs with zero Python installation. The dump is
@@ -44,57 +44,57 @@ Use the stubs generator only when its MemoryPackable attribute arguments are rea
 
 ## Rust workspace
 
-The native core lives in the Cargo workspace under `rust/` (`rust/Cargo.toml`,
-`rust/Cargo.lock`, `rust/crates/*`):
+The native core lives in the root Cargo workspace (`Cargo.toml`, `Cargo.lock`,
+`crates/*`), with shared MasterBin schema data under `schemas/masterbin_schema.json`:
 
 | Crate | Responsibility |
 | --- | --- |
-| `rust/crates/hbr-asset-types` | Shared domain IDs, error taxonomy, query/response models, job state and storage/CDN config |
-| `rust/crates/hbr-unity-meta` | UnityFS and SerializedFile metadata reader plus the `hbr-unity-meta` scanner binary |
-| `rust/crates/hbr-catalog` | Addressables v2 binary catalog parser, effective catalog selector, installation discovery, source resolver, manifests and v1 projections |
-| `rust/crates/hbr-asset-index` | Normalized SQLite schema v2 L0/L1/L2 index engine |
-| `rust/crates/hbr-masterdata` | MasterBin AES/GZip/Brotli decryption, MemoryPack schema deserialization, `dump.cs` schema generator, querying and semantic diff |
-| `rust/crates/hbr-media` | CRIWARE `@UTF` reader, magic sniffing, ACB/AWB pairing, USM metadata/demux, folder categorization and external tool discovery |
-| `rust/crates/hbr-story-data` | Lua story decryption, text inspection, localization parsing, asset reference extraction and `make-langpack` builder |
-| `rust/crates/hbr-unity-backend` | Persistent Python UnityPy worker supervisor and versioned NDJSON client |
-| `rust/crates/hbr-asset-core` | Shared service core backing both CLI and RPC (`discover`, `catalog`, `search`, `metadata`, `index`, `preview`, `export`, `versions`, `masterdata`, `cdn`, `components`, batch presets/media/ledger/report) |
-| `rust/crates/hbr-asset-server` | JSON-RPC 2.0 server over stdio (NDJSON and `Content-Length` framing) and local IPC (Windows Named Pipe / Unix Domain Socket) |
-| `rust/crates/hbrip-cli` | Native `hbrip` CLI binary; runs all asset-core, plain, and `advanced` commands natively with zero Python CLI delegation |
+| `crates/hbr-asset-types` | Shared domain IDs, error taxonomy, query/response models, job state and storage/CDN config |
+| `crates/hbr-unity-meta` | UnityFS and SerializedFile metadata reader plus the `hbr-unity-meta` scanner binary |
+| `crates/hbr-catalog` | Addressables v2 binary catalog parser, effective catalog selector, installation discovery, source resolver, manifests and v1 projections |
+| `crates/hbr-asset-index` | Normalized SQLite schema v2 L0/L1/L2 index engine |
+| `crates/hbr-masterdata` | MasterBin AES/GZip/Brotli decryption, MemoryPack schema deserialization, `dump.cs` schema generator, querying and semantic diff |
+| `crates/hbr-media` | CRIWARE `@UTF` reader, magic sniffing, ACB/AWB pairing, USM metadata/demux, folder categorization and external tool discovery |
+| `crates/hbr-story-data` | Lua story decryption, text inspection, localization parsing, asset reference extraction and `make-langpack` builder |
+| `crates/hbr-unity-backend` | Persistent Python UnityPy worker supervisor and versioned NDJSON client |
+| `crates/hbr-asset-core` | Shared service core backing both CLI and RPC (`discover`, `catalog`, `search`, `metadata`, `index`, `preview`, `export`, `versions`, `masterdata`, `cdn`, `components`, batch presets/media/ledger/report) |
+| `crates/hbr-asset-server` | JSON-RPC 2.0 server over stdio (NDJSON and `Content-Length` framing) and local IPC (Windows Named Pipe / Unix Domain Socket) |
+| `crates/hbrip-cli` | Native `hbrip` CLI binary; runs all asset-core, plain, and `advanced` commands natively with zero Python CLI delegation |
 
-Run Rust tests and builds from the repository root or inside `rust/`:
+Run Rust tests and builds directly from the repository root:
 
 ```sh
-cargo test --workspace --locked --manifest-path rust/Cargo.toml
-cargo build --release --locked --manifest-path rust/Cargo.toml
+cargo test --workspace --locked
+cargo build --release --locked
 ```
 
 ## Persistent UnityPy worker and split packaging
 
-Unity object decoding and texture/model/asset export are isolated behind the
-persistent worker under `backends/unitypy/` and the minimal `hbrip/` exporter
-modules:
+Unity object decoding and texture/model/asset export are isolated in the
+self-contained optional Python subproject under `worker/` (`worker/pyproject.toml`,
+`worker/uv.lock`, `worker/hbrip_worker/`):
 
-- `backends/unitypy/worker.py`: long-lived stdin/stdout NDJSON worker
+- `worker/hbrip_worker/worker.py`: long-lived stdin/stdout NDJSON worker
   (`protocol: "1.0"`). Redirects incidental Python stdout/warnings to `stderr` so
   the protocol stream stays clean, enforces configured path allowlists
   (`PathGuard` and dynamic `allow_roots`), caches loaded `UnityPy.Environment`
   closures in a bounded LRU cache (`BoundedEnvCache`), and serves `hello`, `ping`,
   `clear_cache`, `preview`, `export`, `extract_text_bytes`, `scan_bundle` and
   `shutdown`.
-- `backends/unitypy/worker_entry.py`: frozen PyInstaller entry point that runs the
+- `worker/hbrip_worker/worker_entry.py`: frozen PyInstaller entry point that runs the
   persistent worker by default or `--self-check` for verifying frozen native
   decoders and `masterbin_schema.json`.
-- `hbrip-worker.spec`: directory-based (`onedir`) PyInstaller spec producing
+- `worker/hbrip-worker.spec`: directory-based (`onedir`) PyInstaller spec producing
   `dist/hbrip-unitypy-worker/` without onefile unpack latency while collecting
-  only the explicit minimal `hbrip` worker allowlist, UnityPy, native texture
+  only the explicit `hbrip_worker` module allowlist, UnityPy, native texture
   decoders (`texture2ddecoder`, `etcpak`, `astc_encoder`, `archspec`), `brotli`,
-  `Crypto` and `hbrip/masterbin_schema.json` and excluding test-only and removed
+  `Crypto` and `schemas/masterbin_schema.json`, excluding test-only and removed
   CLI modules (`zhconv`, `rich`, `psutil`, `pytest`).
 
 `build.py` defaults to split packaging (`--mode split`):
 
 ```sh
-uv run --locked python build.py --mode split
+uv run --project worker --locked python build.py --mode split
 ```
 
 It runs `check_source.py`, `cargo test --workspace --locked`,

@@ -1,6 +1,6 @@
 import json, UnityPy
-from hbrip import config  # noqa
-from hbrip.exporters import get_exporter
+from hbrip_worker import config  # noqa
+from hbrip_worker.exporters import get_exporter
 
 
 def test_mono_json(samples, tmp_path):

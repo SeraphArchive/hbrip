@@ -1,6 +1,6 @@
 import importlib, sys
 import pytest
-from hbrip import config
+from hbrip_worker import config
 
 
 def test_stub_installed_for_missing_module():

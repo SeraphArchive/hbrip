@@ -1,5 +1,5 @@
 import os, pathlib
-from hbrip.extract import _place_outputs
+from hbrip_worker.extract import _place_outputs
 
 
 def test_place_primary_only(tmp_path):

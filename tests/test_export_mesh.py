@@ -3,9 +3,9 @@ import pathlib
 from tests.inputs import FIXTURES as _FIXTURES
 import UnityPy
 import pytest
-from hbrip import config  # noqa
-from hbrip.exporters import get_exporter, mesh
-from hbrip.extract import _place_outputs
+from hbrip_worker import config  # noqa
+from hbrip_worker.exporters import get_exporter, mesh
+from hbrip_worker.extract import _place_outputs
 
 
 def _find(type_name, *subdirs, base=str(_FIXTURES)):

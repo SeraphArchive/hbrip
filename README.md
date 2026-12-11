@@ -45,8 +45,10 @@ asset-core, plain, and `advanced` commands. Game files are supplied by you.
 With Rust (stable), Python 3.14, uv and Windows x64:
 
 ```sh
-uv sync --locked --extra dev
-uv run --locked python build.py
+cargo test --workspace --locked
+cargo build --release --locked
+uv sync --project worker --locked --extra dev
+uv run --project worker --locked python build.py
 ```
 
 Split ZIP archives (`hbrip-<version>-windows-x64-core.zip` and

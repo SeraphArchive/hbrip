@@ -51,7 +51,7 @@ tables. The current chain is:
 
 1. Outer AES-256-CBC, remove the first 16 plaintext bytes, then gzip.
 2. Inner AES-256-CBC, remove the first 16 plaintext bytes, then Brotli.
-3. MemoryPack decoding using `hbrip/masterbin_schema.json`, or the file named by
+3. MemoryPack decoding using `schemas/masterbin_schema.json`, or the file named by
    `--schema` on `gamedata` and `translation`.
 
 For both AES layers, the password is SHA-256 of the layer key. Input bytes 16–31
@@ -64,7 +64,7 @@ and emits field-named objects. Unknown-schema payloads use the most-decoded `.bi
 fallback, including legacy FlatBuffers tables that carry only the outer layer.
 
 `--schema <path>` selects the schema for that one command. The path is read as
-given. It is not copied over `hbrip/masterbin_schema.json`, and omitting the flag
+given. It is not copied over `schemas/masterbin_schema.json`, and omitting the flag
 keeps that shipped file. The command prints `schema: <sha256>` for the file it
 loaded, and the same digest is `schemaDigest` in the preset report. A missing or
 non-JSON file fails the command; it does not fall back to the shipped schema.
@@ -199,7 +199,7 @@ replace.
 ## CRIWARE
 
 `hbr-media` identifies files by magic instead of relying on extensions and reads
-CRI `@UTF` tables (with `hbrip/utf.py` kept as a lightweight helper for tests).
+CRI `@UTF` tables (with `worker/hbrip_worker/utf.py` kept as a lightweight helper for tests).
 AWB banks are paired to ACB cue sheets by the content MD5 in `StreamAwbHash`,
 preserving cue names when available. HCA decoding uses the configured keycode
 through vgmstream. WAV is the decoded intermediate; final audio can be Opus,

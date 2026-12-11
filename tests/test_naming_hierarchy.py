@@ -9,7 +9,7 @@ what UnityPy actually surfaces (verified against a real bundle):
 A PPtr is {"m_FileID": int, "m_PathID": int}; m_FileID==0 means same file,
 otherwise it is a 1-based index into the SerializedFile's externals list.
 """
-from hbrip.naming import Hierarchy, output_path_for
+from hbrip_worker.naming import Hierarchy, output_path_for
 
 
 def _pptr(pid, fid=0):

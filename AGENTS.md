@@ -13,8 +13,8 @@ For workflows, dependencies or packaging, read [docs/releasing.md](docs/releasin
 ## Validation
 
 - Run `python check_source.py` and `git diff --check` after editing public files.
-- Use `uv sync --locked --extra dev` and `uv run --locked pytest -q` for Python changes.
-- For packaging changes, run `uv run --locked python build.py` on Windows x64;
+- Use `cargo test --workspace --locked` for Rust changes, and `uv sync --project worker --locked --extra dev` / `uv run --project worker --locked pytest -q` for worker and CLI integration tests.
+- For packaging changes, run `uv run --project worker --locked python build.py` on Windows x64;
   check the ZIPs, checksums, notices and native CLI / frozen worker smoke checks.
 - Report skipped real-input tests separately from passing tests. Local checks do
   not establish a hosted Actions result or compatibility with every game version.

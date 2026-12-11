@@ -24,6 +24,11 @@ import time
 import traceback
 import warnings
 
+if not getattr(sys, "frozen", False):
+    _worker_root = str(pathlib.Path(__file__).resolve().parents[1])
+    if _worker_root not in sys.path:
+        sys.path.insert(0, _worker_root)
+
 PROTOCOL_VERSION = "1.0"
 WORKER_VERSION = "0.2.0"
 L1_PARSER_REVISION = 1
@@ -355,7 +360,7 @@ class BoundedEnvCache:
 
     @staticmethod
     def _fingerprint(paths: list[pathlib.Path], dep_fingerprint: str) -> tuple[tuple, int]:
-        import hbrip.config  # noqa: F401
+        import hbrip_worker.config  # noqa: F401
         import UnityPy
 
         unity_ver = getattr(UnityPy.config, "FALLBACK_UNITY_VERSION", "")
@@ -394,7 +399,7 @@ class BoundedEnvCache:
         paths: list[pathlib.Path],
         dep_fingerprint: str,
     ) -> tuple[object, bool, dict[str, set[str]]]:
-        import hbrip.config  # noqa: F401
+        import hbrip_worker.config  # noqa: F401
         import UnityPy
 
         key_before, total_size = self._fingerprint(paths, dep_fingerprint)
@@ -432,7 +437,7 @@ class BoundedEnvCache:
 
 
 def _container_map(env) -> dict[tuple[str | None, int], str]:
-    from hbrip.extract import _container_map as extract_container_map
+    from hbrip_worker.extract import _container_map as extract_container_map
 
     return extract_container_map(env)
 
@@ -550,7 +555,7 @@ def _find_target_objects(
 
 def _parse_cri_audio_preview(raw: bytes) -> dict:
     """Parse CRIWARE `@UTF` (ACB) or `AFS2` (AWB) metadata for bundle-internal audio TextAssets."""
-    from hbrip.utf import UTF
+    from hbrip_worker.utf import UTF
 
     info: dict = {"byte_size": len(raw)}
     if raw.startswith(b"@UTF"):
@@ -721,8 +726,8 @@ def _decode_texture_or_sprite_image(obj, tname: str, meta: dict):
 
 
 def _handle_preview(params: dict, guard: PathGuard, cache: BoundedEnvCache) -> dict:
-    from hbrip import lua as hbr_lua
-    from hbrip import masterbin
+    from hbrip_worker import lua as hbr_lua
+    from hbrip_worker import masterbin
 
     bundle_paths = [guard.check_read(p) for p in params.get("bundle_paths", [])]
     if not bundle_paths:
@@ -951,7 +956,7 @@ def _cleanup_temp_strays(tmp: pathlib.Path) -> None:
 
 
 def _handle_export(params: dict, guard: PathGuard, cache: BoundedEnvCache) -> dict:
-    from hbrip import exporters, extract as hbr_extract
+    from hbrip_worker import exporters, extract as hbr_extract
 
     target_bundle = guard.check_read(params["target_bundle"])
     dep_bundles = [guard.check_read(p) for p in params.get("dep_bundles", [])]
@@ -1029,7 +1034,7 @@ def _handle_export(params: dict, guard: PathGuard, cache: BoundedEnvCache) -> di
 
     # Load closure ONCE via cache and obtain target_bundle's SerializedFile names directly.
     import UnityPy
-    from hbrip.exporters import text as text_exporter
+    from hbrip_worker.exporters import text as text_exporter
 
     prev_schema = text_exporter.ACTIVE_SCHEMA
     prev_unity_ver = UnityPy.config.FALLBACK_UNITY_VERSION
@@ -1108,7 +1113,7 @@ def _handle_export_loaded(
             "corrupt or unsupported Unity bundle: no SerializedFile found"
         )
 
-    # Reuse hbrip.extract's naming, deduplication, and exporter dispatch logic
+    # Reuse hbrip_worker.extract's naming, deduplication, and exporter dispatch logic
     cont = hbr_extract._container_map(env)
     shared_st = hbr_extract._sprite_texture_shared(env, cont)
     hier = hbr_extract.Hierarchy(env, cont)
@@ -1447,7 +1452,7 @@ def _handle_extract_text_bytes(params: dict, guard: PathGuard, cache: BoundedEnv
 
 def _scan_bundle_unitypy(bundle_path: pathlib.Path) -> list[dict]:
     """Extract normalized L1 metadata dicts directly via UnityPy without importing legacy index modules."""
-    import hbrip.config  # noqa: F401  (sets fallback Unity version & FMOD stubs)
+    import hbrip_worker.config  # noqa: F401  (sets fallback Unity version & FMOD stubs)
     import UnityPy
     from UnityPy.files.SerializedFile import SerializedFile as _UnitySerializedFile
 
@@ -1644,7 +1649,7 @@ def _dispatch(
                     max_bytes=params.get("max_cache_bytes"),
                 )
             try:
-                import hbrip.config  # noqa: F401
+                import hbrip_worker.config  # noqa: F401
                 import UnityPy
 
                 upy_ver = getattr(UnityPy, "__version__", "unknown")

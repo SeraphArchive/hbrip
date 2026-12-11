@@ -8,7 +8,7 @@ it is byte-identical to the texture.
 import types
 import pathlib
 
-from hbrip.extract import (
+from hbrip_worker.extract import (
     _sprite_texture_shared,
     _sprite_dst,
     _dedup_identical_sprite,

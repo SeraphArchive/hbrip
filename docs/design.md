@@ -7,10 +7,10 @@ media. Bundle exports use embedded type trees through UnityPy. Runtime extractio
 does not require IL2CPP decompilation; regenerating the MasterBin schema is a
 separate maintainer operation.
 
-`hbrip` (`rust/crates/hbrip-cli`) is the native Rust executable handling all
+`hbrip` (`crates/hbrip-cli`) is the native Rust executable handling all
 asset-core, plain extraction, and `advanced` commands with zero Python CLI
 delegation. Python is invoked only via the lazily spawned persistent UnityPy
-Worker (`backends/unitypy/worker.py`) when Unity bundle object decoding or export
+Worker (`worker/hbrip_worker/worker.py`) when Unity bundle object decoding or export
 is needed. The schema generator is an `advanced` command rather than a plain one,
 because it takes an explicit dump and destination instead of an install and
 output folder.
@@ -63,7 +63,7 @@ and `hbr-asset-core`):
 
 ## Export and naming
 
-`backends/unitypy/worker.py` visits supported objects and dispatches to `hbrip/exporters/`. Names prefer
+`worker/hbrip_worker/worker.py` visits supported objects and dispatches to `worker/hbrip_worker/exporters/`. Names prefer
 container paths, then reconstructed GameObject/component hierarchy, and finally
 CAB-qualified unnamed identity. Cross-file references are resolved within the
 loaded closure where possible; an unresolved reference remains explicit.
@@ -117,7 +117,7 @@ Optional media executables are located externally; see [releasing](releasing.md)
 
 ## Rust asset-core, Worker, and RPC service
 
-The Rust workspace under `rust/` provides the shared native asset library, CLI,
+The root Rust Cargo workspace (`Cargo.toml`, `crates/*`) provides the shared native asset library, CLI,
 and local JSON-RPC 2.0 service:
 
 - `hbr-asset-types`, `hbr-catalog`, `hbr-unity-meta`, and `hbr-asset-index`:
@@ -130,7 +130,7 @@ and local JSON-RPC 2.0 service:
   decryption/MemoryPack querying/diffing and `dump.cs` schema generation, CRIWARE
   `@UTF`/ACB/AWB/USM inspection/demux/categorization, and HBR Lua decryption with
   asset-reference extraction and `make-langpack` assembly.
-- `hbr-unity-backend` + `backends/unitypy/worker.py`: lazily spawned persistent
+- `hbr-unity-backend` + `worker/hbrip_worker/worker.py`: lazily spawned persistent
   Python UnityPy Worker using versioned NDJSON control messages, stderr log
   isolation, root-path allowlisting, bounded environment caching, crash restart,
   and controlled temp-file handoff for previews and exports.

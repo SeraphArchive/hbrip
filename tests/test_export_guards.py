@@ -8,8 +8,8 @@ Reproduces two real ``_skipped.log`` categories:
     "Texture2D" whose stream resource resolves to the CWD directory.
 """
 import pytest
-from hbrip import config  # noqa
-from hbrip.exporters import get_exporter
+from hbrip_worker import config  # noqa
+from hbrip_worker.exporters import get_exporter
 
 
 def test_mesh_export_nonstr_raises_clean_error(tmp_path):

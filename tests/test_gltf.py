@@ -1,5 +1,5 @@
 import json, struct
-from hbrip.gltf import build_glb
+from hbrip_worker.gltf import build_glb
 
 
 def test_build_glb_minimal_triangle():

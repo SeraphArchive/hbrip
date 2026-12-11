@@ -12,7 +12,10 @@ __pycache__/
 htmlcov/
 /build/
 /dist/
-/rust/target/
+/target/
+/worker/build/
+/worker/dist/
+/worker/.venv/
 
 # Local extraction output, captures and game inputs
 /out/

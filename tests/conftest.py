@@ -143,7 +143,7 @@ def export_bundle_via_worker(
     When `dep_bundles` is omitted (`None`), sibling `*.bundle` files in `target.parent`
     are automatically included so cross-bundle CAB dependency closures stay intact.
     """
-    from backends.unitypy import worker
+    from hbrip_worker import worker
 
     target_p = pathlib.Path(target).resolve()
     out_p = pathlib.Path(out_dir).resolve()

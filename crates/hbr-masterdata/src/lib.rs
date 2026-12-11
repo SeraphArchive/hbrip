@@ -813,11 +813,8 @@ mod tests {
 
     #[test]
     fn real_masterbin_fixtures_decode_identically() {
-        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("..");
-        let schema_path = repo_root.join("hbrip").join("masterbin_schema.json");
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let schema_path = repo_root.join("schemas").join("masterbin_schema.json");
         let fixtures_dir = repo_root.join("tests").join("fixtures").join("masterbin");
         if !schema_path.is_file() || !fixtures_dir.is_dir() {
             return;
