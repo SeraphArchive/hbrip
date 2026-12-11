@@ -48,6 +48,17 @@ impl CatalogKey {
             _ => None,
         }
     }
+
+    /// String representation matching Python `ingest_l0` (`str` as-is, non-strings JSON-encoded).
+    pub fn to_index_key(&self) -> String {
+        match self {
+            Self::Str(s) => s.clone(),
+            Self::Int(n) => n.to_string(),
+            Self::Bool(b) => b.to_string(),
+            Self::Hash(h) => serde_json::to_string(h).unwrap_or_else(|_| h.clone()),
+            Self::Null => "null".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -226,10 +237,12 @@ impl Catalog {
         })
     }
 
-    /// Extract unique catalog bundles keyed by on-disk bundle filename.
+    /// Extract unique catalog bundles keyed by on-disk bundle filename (deterministic offset order).
     pub fn bundles(&self) -> BTreeMap<String, CatalogBundleEntry> {
+        let mut locs: Vec<&CatalogLocation> = self.locations.values().collect();
+        locs.sort_by_key(|l| l.offset);
         let mut out: BTreeMap<String, CatalogBundleEntry> = BTreeMap::new();
-        for loc in self.locations.values() {
+        for loc in locs {
             if !loc.is_bundle() {
                 continue;
             }
@@ -274,7 +287,7 @@ impl Catalog {
         }
     }
 
-    /// Decode all string-keyed addresses and deduplicated owner -> dependency edges.
+    /// Decode all addresses (preserving string & non-string keys) and deduplicated owner -> dependency edges.
     pub fn extract_addresses_and_deps(
         &self,
     ) -> (Vec<DecodedAddress>, BTreeMap<String, BTreeSet<String>>) {
@@ -282,7 +295,7 @@ impl Catalog {
         let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
         for (key, loc_offs) in &self.key_entries {
-            let Some(skey) = key.as_str() else { continue };
+            let skey = key.to_index_key();
             for (ord, lo) in loc_offs.iter().enumerate() {
                 let Some(loc) = self.locations.get(lo) else {
                     continue;
@@ -305,7 +318,7 @@ impl Catalog {
                 }
 
                 addrs.push(DecodedAddress {
-                    key: skey.to_string(),
+                    key: skey.clone(),
                     internal_id: loc.internal_id.clone(),
                     type_name: loc.type_name.clone(),
                     owner_bundle: owner,
@@ -344,7 +357,7 @@ pub fn internal_id_basename(internal_id: &str) -> &str {
 struct Reader<'a> {
     data: &'a [u8],
     version: i32,
-    str_cache: HashMap<u32, String>,
+    str_cache: HashMap<(u32, char), String>,
 }
 
 impl<'a> Reader<'a> {
@@ -452,7 +465,7 @@ impl<'a> Reader<'a> {
         if enc_off == U32_MAX {
             return Ok(None);
         }
-        if let Some(cached) = self.str_cache.get(&enc_off) {
+        if let Some(cached) = self.str_cache.get(&(enc_off, sep)) {
             return Ok(Some(cached.clone()));
         }
         let unicode = (enc_off & 0x8000_0000) != 0;
@@ -463,7 +476,7 @@ impl<'a> Reader<'a> {
         } else {
             self.read_basic_string(off, unicode)?
         };
-        self.str_cache.insert(enc_off, val.clone());
+        self.str_cache.insert((enc_off, sep), val.clone());
         Ok(Some(val))
     }
 

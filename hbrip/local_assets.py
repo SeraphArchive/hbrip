@@ -21,6 +21,7 @@ import dataclasses
 import hashlib
 import json
 import pathlib
+import struct
 from typing import Iterable
 
 from Crypto.Cipher import AES
@@ -98,7 +99,7 @@ def decrypt_local_assets_bytes(
     if not raw:
         raise ValueError("local_assets_list payload is empty")
     try:
-        text = raw.decode("utf-8-sig").strip()
+        text = "".join(raw.decode("utf-8-sig").split())
     except UnicodeDecodeError as exc:
         raise ValueError(f"local_assets_list is not valid UTF-8 text: {exc}") from None
     try:
@@ -123,14 +124,168 @@ def decrypt_local_assets_bytes(
     return frozenset(doc["files"]), hashlib.sha256(plain).hexdigest()
 
 
-def extract_raw_from_resources_assets(resources_assets_path: str | pathlib.Path) -> bytes | None:
-    """Read the ``local_assets_list.json`` TextAsset bytes from ``resources.assets``."""
-    from . import config  # noqa: F401  (sets fallback Unity version)
-    import UnityPy
+def _extract_text_asset_pure_python(
+    path: pathlib.Path, target_names: tuple[str, ...] = ("local_assets_list.json", "local_assets_list")
+) -> tuple[bool, bytes | None]:
+    """Bounded pure-Python SerializedFile v17..22 TextAsset reader (no UnityPy startup in L0).
 
+    Returns ``(handled, payload_or_none)``. ``handled=False`` signals callers to
+    fall back to UnityPy for older/unusual SerializedFile versions.
+    """
+    CLASS_ID_TEXT_ASSET = 49
+    MAX_METADATA_BYTES = 64 * 1024 * 1024
+    MAX_TEXT_ASSET_BYTES = 64 * 1024 * 1024
+    total_size = path.stat().st_size
+    if total_size < 20:
+        return False, None
+    with open(path, "rb") as fh:
+        hdr = fh.read(min(total_size, 48))
+        if len(hdr) < 20 or hdr.startswith(b"UnityFS\0"):
+            return False, None
+        meta_size, file_size, version, data_offset = struct.unpack_from(">IIII", hdr, 0)
+        if not (17 <= version <= 22):
+            return False, None
+        big_endian = hdr[16] != 0
+        pos = 20
+        if version >= 22:
+            if len(hdr) < 48:
+                return False, None
+            meta_size, file_size, data_offset, _unk = struct.unpack_from(">Iqqq", hdr, 20)
+            pos = 48
+        if (
+            file_size < 0
+            or data_offset < 0
+            or file_size > total_size
+            or meta_size <= 0
+            or meta_size > MAX_METADATA_BYTES
+            or pos + meta_size > total_size
+        ):
+            return False, None
+        fh.seek(pos)
+        meta = fh.read(meta_size)
+        if len(meta) != meta_size:
+            return False, None
+
+        bo = ">" if big_endian else "<"
+        mp = 0
+
+        def _u32() -> int:
+            nonlocal mp
+            v = struct.unpack_from(bo + "I", meta, mp)[0]
+            mp += 4
+            return v
+
+        def _i32() -> int:
+            nonlocal mp
+            v = struct.unpack_from(bo + "i", meta, mp)[0]
+            mp += 4
+            return v
+
+        def _i64() -> int:
+            nonlocal mp
+            v = struct.unpack_from(bo + "q", meta, mp)[0]
+            mp += 8
+            return v
+
+        def _align4() -> None:
+            nonlocal mp
+            mp = (mp + 3) & ~3
+
+        try:
+            nul = meta.index(b"\x00", mp)
+            mp = nul + 1
+            _target_platform = _i32()
+            enable_type_tree = meta[mp] != 0
+            mp += 1
+            type_count = _i32()
+            if type_count < 0 or type_count > 100_000:
+                return False, None
+            type_class_ids: list[int] = []
+            for _ in range(type_count):
+                cid = _i32()
+                mp += 1  # is_stripped_type
+                mp += 2  # script_type_index
+                if cid == 114:
+                    mp += 16  # script_id
+                mp += 16  # old_type_hash
+                if enable_type_tree:
+                    node_count = _i32()
+                    str_buf_size = _i32()
+                    if node_count < 0 or str_buf_size < 0:
+                        return False, None
+                    node_size = 32 if version >= 19 else 24
+                    mp += node_count * node_size + str_buf_size
+                    if version >= 21:
+                        dep_count = _i32()
+                        if dep_count < 0:
+                            return False, None
+                        mp += dep_count * 4
+                type_class_ids.append(cid)
+
+            obj_count = _i32()
+            if obj_count < 0 or obj_count > 2_000_000:
+                return False, None
+            text_locs: list[tuple[int, int]] = []
+            for _ in range(obj_count):
+                _align4()
+                _path_id = _i64()
+                rel_start = _i64() if version >= 22 else _u32()
+                byte_size = _u32()
+                type_id = _i32()
+                if rel_start < 0 or type_id < 0 or type_id >= len(type_class_ids):
+                    return False, None
+                if type_class_ids[type_id] == CLASS_ID_TEXT_ASSET:
+                    text_locs.append((data_offset + rel_start, byte_size))
+        except (ValueError, IndexError, struct.error):
+            return False, None
+
+        for byte_offset, byte_size in text_locs:
+            if byte_size < 8 or byte_size > MAX_TEXT_ASSET_BYTES:
+                continue
+            if byte_offset + byte_size > total_size:
+                continue
+            fh.seek(byte_offset)
+            peek = fh.read(min(byte_size, 264))
+            if len(peek) < 4:
+                continue
+            name_len = struct.unpack_from(bo + "i", peek, 0)[0]
+            if name_len < 0 or name_len > 256 or 4 + name_len > len(peek):
+                continue
+            try:
+                name = peek[4:4 + name_len].decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if name not in target_names:
+                continue
+            fh.seek(byte_offset)
+            full = fh.read(byte_size)
+            after_name = (4 + name_len + 3) & ~3
+            if after_name + 4 > len(full):
+                return False, None
+            script_len = struct.unpack_from(bo + "i", full, after_name)[0]
+            if script_len < 0 or after_name + 4 + script_len > len(full):
+                return False, None
+            return True, full[after_name + 4:after_name + 4 + script_len]
+    return True, None
+
+
+def extract_raw_from_resources_assets(resources_assets_path: str | pathlib.Path) -> bytes | None:
+    """Read the ``local_assets_list.json`` TextAsset bytes from ``resources.assets``.
+
+    Uses a bounded pure-Python SerializedFile v17..22 reader first so L0 does not
+    start UnityPy on standard HBR installations, falling back to UnityPy only for
+    older/unusual SerializedFile layouts.
+    """
     path = pathlib.Path(resources_assets_path)
     if not path.is_file():
         return None
+    handled, payload = _extract_text_asset_pure_python(path)
+    if handled:
+        return payload
+
+    from . import config  # noqa: F401  (sets fallback Unity version)
+    import UnityPy
+
     env = UnityPy.load(str(path))
     for obj in env.objects:
         if obj.type.name != "TextAsset":
@@ -238,7 +393,7 @@ def diff_routing_vs_disk(
     if not local_assets.available:
         return []
     discrepancies: list[RoutingDiscrepancy] = []
-    sound_filenames = sound_filenames or set()
+    upper_sounds = {s.upper() for s in (sound_filenames or ())}
     bundle_addresses = bundle_addresses or {}
     for bfile in sorted(set(catalog_remote_bundles)):
         listed = local_assets.contains(bfile)
@@ -246,9 +401,9 @@ def diff_routing_vs_disk(
         if listed and not present:
             matched_addr = None
             has_sound = False
-            if sound_filenames:
+            if upper_sounds:
                 for addr in bundle_addresses.get(bfile, ()):
-                    if sound_file_hash_name(addr) in sound_filenames:
+                    if sound_file_hash_name(addr) in upper_sounds:
                         has_sound = True
                         matched_addr = addr
                         break

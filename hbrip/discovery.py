@@ -64,6 +64,11 @@ def discover_bundles(path, *, extra_cache_dirs=(), include_windows_cache=False):
                     cache_dirs.append(u_cache)
     for cdir in cache_dirs:
         for b in cdir.glob("*/*/__data"):
+            # Never pick Unity's in-progress Temp cache or locked active downloads
+            if b.parent.parent.name.lower() == "temp":
+                continue
+            if (b.parent / "__lock").exists():
+                continue
             seen.add(str(b))
     return sorted(seen)
 

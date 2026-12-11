@@ -11,10 +11,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::discovery::find_asset_bundle_cache;
-use crate::local_assets::{diff_routing_vs_disk, LocalAssetsListResult, RoutingDiscrepancy};
+use crate::local_assets::{
+    diff_routing_vs_disk, sound_file_hash_name, LocalAssetsListResult, RoutingDiscrepancy,
+};
 use crate::parser::Catalog;
 
 pub const ZERO_HASH_HEX: &str = "00000000000000000000000000000000";
+
+type FileStatEntry = (PathBuf, Option<u64>, Option<i64>);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CacheRoots {
@@ -68,6 +72,13 @@ pub struct BundleResolutionReport {
     pub counts_by_availability: BTreeMap<String, usize>,
 }
 
+pub fn is_sound_backed_relative_path(rel: Option<&str>) -> bool {
+    match rel {
+        Some(r) => r.starts_with("Sound/") || r.starts_with("persistent/Sound/"),
+        None => false,
+    }
+}
+
 pub fn is_remote_internal_id(internal_id: Option<&str>) -> bool {
     let Some(s) = internal_id else { return false };
     let low = s.trim().to_ascii_lowercase();
@@ -103,19 +114,33 @@ pub fn read_settings_catalog_info(aa_dir: &Path) -> (Option<String>, Option<Stri
 }
 
 fn extract_catalog_hash_from_uri(s: &str) -> Option<String> {
-    let idx = s.find("catalog_")?;
-    let rest = &s[idx + "catalog_".len()..];
-    let dot = rest.find('.')?;
-    let hash_part = &rest[..dot];
-    let ext = &rest[dot + 1..];
-    if (ext.starts_with("hash") || ext.starts_with("bin"))
-        && (16..=64).contains(&hash_part.len())
-        && hash_part.chars().all(|c| c.is_ascii_hexdigit())
-    {
-        Some(hash_part.to_ascii_lowercase())
-    } else {
-        None
+    let mut offset = 0usize;
+    while let Some(rel) = s[offset..].find("catalog_") {
+        let start = offset + rel + "catalog_".len();
+        let rest = &s[start..];
+        if let Some(dot) = rest.find('.') {
+            let hash_part = &rest[..dot];
+            let after_dot = &rest[dot + 1..];
+            let ext_valid = after_dot == "hash"
+                || after_dot == "bin"
+                || after_dot.starts_with("hash?")
+                || after_dot.starts_with("hash#")
+                || after_dot.starts_with("bin?")
+                || after_dot.starts_with("bin#");
+            if ext_valid
+                && (16..=64).contains(&hash_part.len())
+                && hash_part.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                return Some(hash_part.to_ascii_lowercase());
+            }
+        }
+        offset = start;
     }
+    None
+}
+
+fn is_valid_asset_hash(s: &str) -> bool {
+    (16..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn extract_asset_version_from_uri(s: &str) -> Option<String> {
@@ -151,6 +176,26 @@ pub fn discover_cache_roots(
     fetched_cache_dir: Option<&Path>,
     auto_detect_windows: bool,
 ) -> CacheRoots {
+    discover_cache_roots_with_options(
+        game_or_aa_path,
+        unity_cache_dirs,
+        remote_catalog_dirs,
+        fetched_cache_dir,
+        &[],
+        auto_detect_windows,
+        None,
+    )
+}
+
+pub fn discover_cache_roots_with_options(
+    game_or_aa_path: Option<&Path>,
+    unity_cache_dirs: &[PathBuf],
+    remote_catalog_dirs: &[PathBuf],
+    fetched_cache_dir: Option<&Path>,
+    persistent_sound_dirs: &[PathBuf],
+    auto_detect_windows: bool,
+    locallow_override: Option<&Path>,
+) -> CacheRoots {
     let mut u_dirs = Vec::new();
     let mut r_dirs = Vec::new();
     let mut s_dirs = Vec::new();
@@ -167,6 +212,9 @@ pub fn discover_cache_roots(
     for d in remote_catalog_dirs {
         push_unique(&mut r_dirs, d.clone());
     }
+    for d in persistent_sound_dirs {
+        push_unique(&mut s_dirs, d.clone());
+    }
 
     if let Some(base) = game_or_aa_path {
         if let Some(bili) = find_asset_bundle_cache(base) {
@@ -174,17 +222,22 @@ pub fn discover_cache_roots(
         }
     }
 
-    if auto_detect_windows {
-        if let Some(ll) = default_windows_locallow_root() {
-            push_unique(&mut u_dirs, ll.join("Unity").join("wfs_HeavenBurnsRed"));
-            push_unique(
-                &mut r_dirs,
-                ll.join("wfs")
-                    .join("HeavenBurnsRed")
-                    .join("com.unity.addressables"),
-            );
-            push_unique(&mut s_dirs, ll.join("wfs").join("HeavenBurnsRed").join("Sound"));
-        }
+    let locallow = match locallow_override {
+        Some(ov) if ov.is_dir() => Some(ov.to_path_buf()),
+        Some(_) => None,
+        None if auto_detect_windows => default_windows_locallow_root(),
+        None => None,
+    };
+
+    if let Some(ll) = locallow {
+        push_unique(&mut u_dirs, ll.join("Unity").join("wfs_HeavenBurnsRed"));
+        push_unique(
+            &mut r_dirs,
+            ll.join("wfs")
+                .join("HeavenBurnsRed")
+                .join("com.unity.addressables"),
+        );
+        push_unique(&mut s_dirs, ll.join("wfs").join("HeavenBurnsRed").join("Sound"));
     }
 
     let f_dir = fetched_cache_dir.filter(|p| p.is_dir()).map(Path::to_path_buf);
@@ -214,9 +267,10 @@ pub fn select_effective_catalog(
         Some(aa) => read_settings_catalog_info(aa),
         None => (None, None),
     };
-    let eff_build_id = build_id
-        .map(str::to_string)
-        .or_else(|| asset_state.build_id.clone());
+    let eff_build_id = asset_state
+        .build_id
+        .clone()
+        .or_else(|| build_id.map(str::to_string));
 
     if let Some(cp) = explicit_catalog {
         if !cp.is_file() {
@@ -260,6 +314,11 @@ pub fn select_effective_catalog(
         .filter(|s| !s.is_empty());
 
     if let Some(wh) = &want_hash {
+        if !is_valid_asset_hash(wh) {
+            return Err(AssetError::invalid_argument(format!(
+                "invalid local_asset_hash (expected 16..=64 hex chars): {wh}"
+            )));
+        }
         let target_name = format!("catalog_{wh}.bin");
         for rdir in &cache_roots.remote_catalog_dirs {
             let cand = rdir.join(&target_name);
@@ -300,7 +359,7 @@ pub fn select_effective_catalog(
         (None, _) => (true, Some("local_asset_hash_unavailable".to_string())),
         (Some(_), None) => (true, Some("installed_asset_hash_unavailable".to_string())),
         (Some(w), Some(i)) if w != i => {
-            let short = &w[..w.len().min(12)];
+            let short: String = w.chars().take(12).collect();
             (true, Some(format!("remote_catalog_missing_for_{short}")))
         }
         _ => (false, None),
@@ -372,13 +431,18 @@ fn stat_file(path: &Path) -> (Option<u64>, Option<i64>) {
     (size, mtime)
 }
 
-fn index_flat_dir(dir: Option<&Path>) -> HashMap<String, (PathBuf, Option<u64>, Option<i64>)> {
+fn index_flat_dir(dir: Option<&Path>) -> HashMap<String, FileStatEntry> {
     let mut out = HashMap::new();
     let Some(d) = dir else { return out };
     let Ok(entries) = fs::read_dir(d) else {
         return out;
     };
     for e in entries.flatten() {
+        if let Ok(ft) = e.file_type() {
+            if !ft.is_file() {
+                continue;
+            }
+        }
         let p = e.path();
         if p.is_file() {
             let (sz, mt) = stat_file(&p);
@@ -388,9 +452,7 @@ fn index_flat_dir(dir: Option<&Path>) -> HashMap<String, (PathBuf, Option<u64>, 
     out
 }
 
-fn index_unity_cache(
-    dirs: &[PathBuf],
-) -> HashMap<(String, String), (PathBuf, Option<u64>, Option<i64>)> {
+fn index_unity_cache(dirs: &[PathBuf]) -> HashMap<(String, String), FileStatEntry> {
     let mut out = HashMap::new();
     for root in dirs {
         let Ok(it1) = fs::read_dir(root) else {
@@ -398,16 +460,34 @@ fn index_unity_cache(
         };
         for e1 in it1.flatten() {
             let p1 = e1.path();
+            if let Ok(ft) = e1.file_type() {
+                if !ft.is_dir() {
+                    continue;
+                }
+            }
             if !p1.is_dir() {
                 continue;
             }
             let bname = e1.file_name().to_string_lossy().into_owned();
+            // Never scan Unity's in-progress download directory (`LocalLow/Unity/Temp`)
+            if bname.eq_ignore_ascii_case("Temp") {
+                continue;
+            }
             let Ok(it2) = fs::read_dir(&p1) else {
                 continue;
             };
             for e2 in it2.flatten() {
                 let p2 = e2.path();
+                if let Ok(ft) = e2.file_type() {
+                    if !ft.is_dir() {
+                        continue;
+                    }
+                }
                 if !p2.is_dir() {
+                    continue;
+                }
+                // Skip active in-progress cache downloads carrying a `__lock` file
+                if p2.join("__lock").exists() {
                     continue;
                 }
                 let hname = e2.file_name().to_string_lossy().to_ascii_lowercase();
@@ -421,6 +501,46 @@ fn index_unity_cache(
                     out.insert(key, (data_path, sz, mt));
                 }
             }
+        }
+    }
+    out
+}
+
+/// Index `StreamingAssets/Sound` and `persistentDataPath/Sound` into uppercase filename -> `(is_install, path, size, mtime_ns)`.
+fn index_sound_dirs(
+    install_sound_dir: Option<&Path>,
+    persistent_sound_dirs: &[PathBuf],
+) -> HashMap<String, (bool, String, FileStatEntry)> {
+    let mut out = HashMap::new();
+    let mut scan = |dir: &Path, is_install: bool| {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            if let Ok(ft) = e.file_type() {
+                if !ft.is_file() {
+                    continue;
+                }
+            }
+            let p = e.path();
+            if p.is_file() {
+                let raw_name = e.file_name().to_string_lossy().into_owned();
+                let upper = raw_name.to_ascii_uppercase();
+                out.entry(upper).or_insert_with(|| {
+                    let (sz, mt) = stat_file(&p);
+                    (is_install, raw_name, (p, sz, mt))
+                });
+            }
+        }
+    };
+    if let Some(sd) = install_sound_dir {
+        if sd.is_dir() {
+            scan(sd, true);
+        }
+    }
+    for pd in persistent_sound_dirs {
+        if pd.is_dir() {
+            scan(pd, false);
         }
     }
     out
@@ -452,6 +572,12 @@ pub fn resolve_bundle_sources_with_sound(
     let installed_files = index_flat_dir(bundles_dir);
     let unity_cache = index_unity_cache(&cache_roots.unity_cache_dirs);
     let fetched_files = index_flat_dir(cache_roots.fetched_cache_dir.as_deref());
+    let sound_files = index_sound_dirs(sound_dir, &cache_roots.persistent_sound_dirs);
+    let bundle_addrs: HashMap<String, Vec<String>> = if !sound_files.is_empty() {
+        cat.bundle_to_addresses()
+    } else {
+        HashMap::new()
+    };
 
     let mut bundles = BTreeMap::new();
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -532,10 +658,41 @@ pub fn resolve_bundle_sources_with_sound(
             }
         }
 
+        // Steam-shipped / downloaded CRIWARE Sound files (`StreamingAssets/Sound/<MD5(addr).upper()>`
+        // or `persistentDataPath/Sound/<MD5(addr).upper()>`) are treated as available (`installed` / `cached`)
+        if local_path.is_none() && !sound_files.is_empty() {
+            if let Some(addrs) = bundle_addrs.get(&bfile) {
+                for addr in addrs {
+                    let key = sound_file_hash_name(addr);
+                    if let Some((is_install, raw_name, (p, sz, mt))) = sound_files.get(&key) {
+                        availability = if *is_install {
+                            Availability::Installed
+                        } else {
+                            Availability::Cached
+                        };
+                        source_kind = Some(if *is_install {
+                            "install".to_string()
+                        } else {
+                            "cache".to_string()
+                        });
+                        local_path = Some(p.clone());
+                        relative_path = Some(if *is_install {
+                            format!("Sound/{raw_name}")
+                        } else {
+                            format!("persistent/Sound/{raw_name}")
+                        });
+                        file_size = *sz;
+                        mtime_ns = *mt;
+                        break;
+                    }
+                }
+            }
+        }
+
         let identity = compute_bundle_identity(
             channel,
             &bfile,
-            bname.as_deref(),
+            Some(logical_name.as_str()),
             chash.as_deref(),
             crc,
             csize,
@@ -567,26 +724,7 @@ pub fn resolve_bundle_sources_with_sound(
 
     let discrepancies = if has_local_list {
         let on_disk_set: HashSet<String> = installed_files.keys().cloned().collect();
-        let sound_names: HashSet<String> = match sound_dir {
-            Some(sd) if sd.is_dir() => fs::read_dir(sd)
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter(|e| e.path().is_file())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect(),
-            _ => HashSet::new(),
-        };
-        let need_addr_map = !sound_names.is_empty()
-            && remote_bundle_files
-                .iter()
-                .any(|bf| effective_local.contains(bf) && !on_disk_set.contains(bf));
-        let bundle_addrs = if need_addr_map {
-            cat.bundle_to_addresses()
-        } else {
-            HashMap::new()
-        };
+        let sound_names: HashSet<String> = sound_files.keys().cloned().collect();
         diff_routing_vs_disk(
             &remote_bundle_files,
             &on_disk_set,

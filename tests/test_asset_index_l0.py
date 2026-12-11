@@ -258,14 +258,16 @@ def test_resolve_bundle_sources_all_availabilities_and_discrepancies(tmp_path):
     assert rep.bundles["cach.bundle"].local_path == ucache / "bn_cache" / ("bb" * 16) / "__data"
     assert rep.bundles["ftch.bundle"].availability == AVAILABILITY_FETCHED
     assert rep.bundles["rem.bundle"].availability == AVAILABILITY_REMOTE_ONLY
-    assert rep.bundles["snd.bundle"].availability == AVAILABILITY_MISSING
+    assert rep.bundles["snd.bundle"].availability == AVAILABILITY_INSTALLED
+    assert rep.bundles["snd.bundle"].source_kind == "install"
+    assert rep.bundles["snd.bundle"].local_path == sound_dir / sound_file_hash_name("Sound/SV0055.acb")
     assert rep.bundles["zero1.bundle"].availability == AVAILABILITY_INSTALLED
     assert rep.bundles["zero2.bundle"].availability == AVAILABILITY_MISSING
 
     # All-zero ABRO hashes produce DISTINCT bundle identities
     assert rep.bundles["zero1.bundle"].identity != rep.bundles["zero2.bundle"].identity
 
-    # Discrepancy reports snd.bundle as listed_local_not_on_disk with matched Sound file
+    # Discrepancy still records snd.bundle as listed_local_not_on_disk with matched Sound file
     assert len(rep.discrepancies) == 1
     d = rep.discrepancies[0]
     assert d.bundle_file == "snd.bundle"
@@ -279,6 +281,38 @@ def test_resolve_bundle_sources_all_availabilities_and_discrepancies(tmp_path):
     doc = json.loads(out_json.read_text(encoding="utf-8"))
     assert doc["format"] == "hbrip.catalog.bundle-sources"
     assert doc["routing"]["discrepancySummary"]["listedLocalMatchedSoundFile"] == 1
+
+
+def test_resolve_bundle_sources_persistent_sound_is_cached_and_l1_skips_sound(tmp_path):
+    from hbrip.index_db import AssetIndexDB
+
+    raw = _build_multi_source_catalog()
+    cat = Catalog.read_bytes(raw)
+    sw = tmp_path / "StandaloneWindows64"
+    sw.mkdir()
+    psound = tmp_path / "persistent_sound"
+    psound.mkdir()
+    sound_hash = sound_file_hash_name("Sound/SV0055.acb")
+    (psound / sound_hash).write_bytes(b"@UTF" + b"\x00" * 32)
+
+    roots = CacheRoots(persistent_sound_dirs=(psound,))
+    rep = resolve_bundle_sources(
+        cat,
+        bundles_dir=sw,
+        cache_roots=roots,
+        load_local_list=False,
+    )
+    assert rep.bundles["snd.bundle"].availability == AVAILABILITY_CACHED
+    assert rep.bundles["snd.bundle"].source_kind == "cache"
+    assert rep.bundles["snd.bundle"].local_path == psound / sound_hash
+    assert rep.bundles["snd.bundle"].relative_path == f"persistent/Sound/{sound_hash}"
+
+    # Verify ingest_l0 marks Sound-backed bundle as already indexed so L1 skips it
+    sel = select_effective_catalog(None, explicit_catalog=_write_tmp_cat(tmp_path))
+    with AssetIndexDB(tmp_path / "idx.sqlite") as db:
+        db.ingest_l0(cat, sel, rep, installation_id="inst-sound-test")
+        pending = db.pending_local_bundles(version_id=1)
+        assert all(p.get("bundle_file") != "snd.bundle" for p in pending)
 
 
 def _write_tmp_cat(tmp_path: pathlib.Path) -> pathlib.Path:

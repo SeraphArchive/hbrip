@@ -30,7 +30,7 @@ class _Reader:
     def __init__(self, data: bytes, version: int = 2):
         self.d = data
         self.version = version
-        self._cache: dict[int, object] = {}
+        self._cache: dict[tuple[int, str], object] = {}
 
     # --- fixed-width scalar reads ---
     def u32(self, pos: int) -> int:
@@ -78,14 +78,15 @@ class _Reader:
     def read_encoded_string(self, enc_off: int, sep: str = "\0") -> str | None:
         if enc_off == _U32_MAX:
             return None
-        if enc_off in self._cache:
-            return self._cache[enc_off]
+        cache_key = (enc_off, sep)
+        if cache_key in self._cache:
+            return self._cache[cache_key]
         unicode = (enc_off & 0x80000000) != 0
         dynamic = (enc_off & 0x40000000) != 0 and sep != "\0"
         off = enc_off & 0x3FFFFFFF
         val = (self._dynamic_string(off, unicode, sep) if dynamic
                else self._basic_string(off, unicode))
-        self._cache[enc_off] = val
+        self._cache[cache_key] = val
         return val
 
     # --- offset arrays (CatalogBinaryReader.ReadOffsetArray) ---
@@ -101,6 +102,8 @@ class _Reader:
 # --- header (ContentCatalogDataBinaryHeader.Read) ---
 def _read_header(r: _Reader) -> dict:
     h = {"magic": r.i32(0), "version": r.i32(4)}
+    if h["magic"] != 0x0DE38942:
+        raise ValueError(f"unexpected catalog magic 0x{h['magic'] & 0xFFFFFFFF:08x}")
     if h["version"] not in (1, 2):
         raise ValueError(f"unsupported catalog version {h['version']}")
     r.version = h["version"]

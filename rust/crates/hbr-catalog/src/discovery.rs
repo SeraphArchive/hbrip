@@ -15,13 +15,14 @@ const MAX_PARENTS: usize = 5;
 /// Normalize an installation path string identically to Python `index_db.normalize_installation_path`.
 pub fn normalize_installation_path(path: &Path) -> String {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| {
-        if path.is_absolute() {
+        let abs = if path.is_absolute() {
             path.to_path_buf()
         } else {
             std::env::current_dir()
                 .map(|cwd| cwd.join(path))
                 .unwrap_or_else(|_| path.to_path_buf())
-        }
+        };
+        lexical_normalize(&abs)
     });
     let mut s = resolved.to_string_lossy().replace('\\', "/");
     let low_prefix = s.to_ascii_lowercase();
@@ -30,6 +31,26 @@ pub fn normalize_installation_path(path: &Path) -> String {
     } else if low_prefix.starts_with("//?/") {
         s = s[4..].to_string();
     }
+    // Collapse duplicate internal slashes (preserving leading UNC `//`)
+    let unc = s.starts_with("//");
+    let mut collapsed = String::with_capacity(s.len());
+    if unc {
+        collapsed.push_str("//");
+    }
+    let mut prev_slash = false;
+    for ch in s[if unc { 2 } else { 0 }..].chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    s = collapsed;
+
     let bytes = s.as_bytes();
     let is_drive_root = bytes.len() == 3 && bytes[1] == b':' && bytes[2] == b'/';
     if s.len() > 1 && !is_drive_root {
@@ -42,6 +63,21 @@ pub fn normalize_installation_path(path: &Path) -> String {
         }
     }
     s.to_lowercase()
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Stable deterministic installation ID matching Python `index_db.stable_installation_id`.
@@ -158,9 +194,9 @@ fn extract_vdf_value(text: &str, key: &str) -> Option<String> {
     for line in text.lines() {
         let mut parts = line.split('"');
         let _ = parts.next();
-        let k = parts.next()?;
+        let Some(k) = parts.next() else { continue };
         let _ = parts.next();
-        let v = parts.next()?;
+        let Some(v) = parts.next() else { continue };
         if k.eq_ignore_ascii_case(key) {
             return Some(v.to_string());
         }
@@ -271,7 +307,7 @@ fn discover_steam_roots() -> Vec<PathBuf> {
             unsafe { RegCloseKey(hkey) };
             return None;
         }
-        let mut buf = vec![0u16; (len as usize + 1) / 2];
+        let mut buf = vec![0u16; (len as usize).div_ceil(2)];
         let rc3 = unsafe {
             RegQueryValueExW(
                 hkey,
@@ -329,6 +365,7 @@ fn discover_steam_roots() -> Vec<PathBuf> {
 /// Never called automatically by the index core without explicit opt-in.
 #[cfg(windows)]
 pub fn read_windows_playerprefs_state(channel: &str) -> AssetState {
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS};
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_BINARY,
         REG_SZ,
@@ -349,29 +386,57 @@ pub fn read_windows_playerprefs_state(channel: &str) -> AssetState {
     let mut local_asset_version = None;
     let mut local_unity_version = None;
 
+    const MAX_REG_DATA_BYTES: usize = 64 * 1024;
     let mut idx = 0u32;
-    loop {
-        let mut name_buf = vec![0u16; 256];
-        let mut name_len = name_buf.len() as u32;
+    'outer: loop {
+        let mut name_buf = vec![0u16; 512];
+        let mut data_buf = vec![0u8; 4096];
         let mut typ = 0u32;
-        let mut data_buf = vec![0u8; 1024];
-        let mut data_len = data_buf.len() as u32;
-        let r = unsafe {
-            RegEnumValueW(
-                hkey,
-                idx,
-                name_buf.as_mut_ptr(),
-                &mut name_len,
-                std::ptr::null_mut(),
-                &mut typ,
-                data_buf.as_mut_ptr(),
-                &mut data_len,
-            )
-        };
-        if r != 0 {
-            break;
+        let mut name_len: u32;
+        let mut data_len: u32;
+        let mut read_ok = false;
+
+        loop {
+            name_len = name_buf.len() as u32;
+            data_len = data_buf.len() as u32;
+            let r = unsafe {
+                RegEnumValueW(
+                    hkey,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    &mut typ,
+                    data_buf.as_mut_ptr(),
+                    &mut data_len,
+                )
+            };
+            if r == 0 {
+                read_ok = true;
+                break;
+            }
+            if r == ERROR_NO_MORE_ITEMS {
+                break 'outer;
+            }
+            if r == ERROR_MORE_DATA {
+                let needed = (data_len as usize).max(data_buf.len() * 2);
+                if needed > MAX_REG_DATA_BYTES {
+                    // Skip huge unrelated PlayerPrefs blobs (e.g. saved JSON) without aborting enumeration!
+                    break;
+                }
+                if (name_len as usize) + 1 >= name_buf.len() && name_buf.len() < 4096 {
+                    name_buf.resize(name_buf.len() * 2, 0);
+                }
+                data_buf.resize(needed, 0);
+                continue;
+            }
+            // Unexpected registry error -> stop enumeration safely
+            break 'outer;
         }
         idx += 1;
+        if !read_ok {
+            continue;
+        }
         let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
         let val = if typ == REG_BINARY {
             let slice = &data_buf[..data_len as usize];
@@ -451,5 +516,37 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_vdf_value_parses_real_steam_acf_structure() {
+        let acf = r#""AppState"
+{
+	"appid"		"1973710"
+	"Universe"		"1"
+	"name"		"Heaven Burns Red"
+	"installdir"		"HeavenBurnsRed"
+	"buildid"		"26958027"
+}
+"#;
+        assert_eq!(
+            extract_vdf_value(acf, "installdir").as_deref(),
+            Some("HeavenBurnsRed")
+        );
+        assert_eq!(
+            extract_vdf_value(acf, "buildid").as_deref(),
+            Some("26958027")
+        );
+    }
+
+    #[test]
+    fn normalize_installation_path_collapses_dot_segments() {
+        let drive = ['h', ':'].iter().collect::<String>();
+        let a = PathBuf::from(format!("{drive}/SteamLibrary/steamapps/common/sub/../HeavenBurnsRed//"));
+        let b = PathBuf::from(format!("{drive}/SteamLibrary/steamapps/common/HeavenBurnsRed"));
+        assert_eq!(
+            normalize_installation_path(&a),
+            normalize_installation_path(&b)
+        );
     }
 }

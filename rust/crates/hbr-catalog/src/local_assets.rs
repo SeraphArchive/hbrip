@@ -92,6 +92,22 @@ pub fn load_local_assets_list(
     resources_assets: Option<&Path>,
     raw_file: Option<&Path>,
 ) -> LocalAssetsListResult {
+    load_local_assets_list_with_key(
+        game_root,
+        resources_assets,
+        raw_file,
+        &default_aes_key(),
+        &default_aes_iv(),
+    )
+}
+
+pub fn load_local_assets_list_with_key(
+    game_root: Option<&Path>,
+    resources_assets: Option<&Path>,
+    raw_file: Option<&Path>,
+    key: &[u8; 16],
+    iv: &[u8; 16],
+) -> LocalAssetsListResult {
     if let Some(rf) = raw_file {
         let src_str = rf.to_string_lossy().into_owned();
         let raw = match fs::read(rf) {
@@ -105,7 +121,7 @@ pub fn load_local_assets_list(
                 };
             }
         };
-        return finish_decrypt_local_list(&raw, src_str);
+        return finish_decrypt_local_list(&raw, src_str, key, iv);
     }
 
     let src_buf = match (resources_assets, game_root) {
@@ -133,7 +149,7 @@ pub fn load_local_assets_list(
         &src_buf,
         &["local_assets_list", "local_assets_list.json"],
     ) {
-        Ok(Some(raw)) => finish_decrypt_local_list(&raw, src_str),
+        Ok(Some(raw)) => finish_decrypt_local_list(&raw, src_str, key, iv),
         Ok(None) => LocalAssetsListResult {
             available: false,
             source_path: Some(src_str),
@@ -149,9 +165,14 @@ pub fn load_local_assets_list(
     }
 }
 
-fn finish_decrypt_local_list(raw: &[u8], source_path: String) -> LocalAssetsListResult {
+fn finish_decrypt_local_list(
+    raw: &[u8],
+    source_path: String,
+    key: &[u8; 16],
+    iv: &[u8; 16],
+) -> LocalAssetsListResult {
     let raw_sha = format!("{:x}", Sha256::digest(raw));
-    match decrypt_local_assets_bytes(raw) {
+    match decrypt_local_assets_bytes_with_key(raw, key, iv) {
         Ok((files, plain_sha)) => LocalAssetsListResult {
             available: true,
             files,
@@ -183,6 +204,10 @@ pub fn diff_routing_vs_disk(
     if !local_assets.available {
         return Vec::new();
     }
+    let upper_sounds: HashSet<String> = sound_filenames
+        .iter()
+        .map(|s| s.to_ascii_uppercase())
+        .collect();
     let unique: BTreeSet<&String> = catalog_remote_bundles.iter().collect();
     let mut out = Vec::new();
     for bfile in unique {
@@ -191,10 +216,10 @@ pub fn diff_routing_vs_disk(
         if listed && !present {
             let mut has_sound = false;
             let mut matched_addr = None;
-            if !sound_filenames.is_empty() {
+            if !upper_sounds.is_empty() {
                 if let Some(addrs) = bundle_addresses.get(bfile) {
                     for addr in addrs {
-                        if sound_filenames.contains(&sound_file_hash_name(addr)) {
+                        if upper_sounds.contains(&sound_file_hash_name(addr)) {
                             has_sound = true;
                             matched_addr = Some(addr.clone());
                             break;
@@ -238,11 +263,13 @@ pub fn decrypt_local_assets_bytes_with_key(
         return Err(AssetError::unsupported("local_assets_list payload is empty"));
     }
     let stripped = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
-    let text = std::str::from_utf8(stripped)
+    let text: String = std::str::from_utf8(stripped)
         .map_err(|e| AssetError::unsupported(format!("local_assets_list invalid UTF-8: {e}")))?
-        .trim();
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
     let mut ct = base64::engine::general_purpose::STANDARD
-        .decode(text)
+        .decode(text.as_bytes())
         .map_err(|e| AssetError::unsupported(format!("local_assets_list invalid base64: {e}")))?;
     if ct.is_empty() || ct.len() % 16 != 0 {
         return Err(AssetError::unsupported(

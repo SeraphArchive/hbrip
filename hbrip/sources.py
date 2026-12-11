@@ -44,6 +44,7 @@ from .local_assets import (
     RoutingDiscrepancy,
     diff_routing_vs_disk,
     load_local_assets_list,
+    sound_file_hash_name,
 )
 
 AVAILABILITY_INSTALLED = "installed"
@@ -70,6 +71,14 @@ ZERO_HASH_HEX = "0" * 32
 
 _CATALOG_HASH_RE = re.compile(r"catalog_([0-9a-fA-F]{16,64})\.(?:hash|bin)\b")
 _CATALOG_VER_RE = re.compile(r"/assets/([^/]+)/[^/]+/catalog_")
+_HEX_HASH_RE = re.compile(r"^[0-9a-f]{16,64}$")
+
+
+def is_sound_backed_relative_path(relative_path: str | None) -> bool:
+    """Return True when a bundle record resolves to a CRIWARE Sound/ file."""
+    if not relative_path:
+        return False
+    return relative_path.startswith("Sound/") or relative_path.startswith("persistent/Sound/")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -358,7 +367,7 @@ def select_effective_catalog(
     installed_ver: str | None = None
     if aa_dir is not None:
         installed_hash, installed_ver = read_settings_catalog_info(aa_dir)
-    eff_build_id = build_id or state.build_id
+    eff_build_id = state.build_id or build_id
 
     if explicit_catalog is not None:
         cp = pathlib.Path(explicit_catalog)
@@ -367,7 +376,8 @@ def select_effective_catalog(
         # Try to infer asset hash from filename catalog_<hash>.bin if not supplied
         m = _CATALOG_HASH_RE.search(cp.name)
         inferred = m.group(1).lower() if m else None
-        eff_hash = (state.local_asset_hash.lower() if state.local_asset_hash else None) or inferred or installed_hash
+        cleaned_state_hash = state.local_asset_hash.strip().lower() if state.local_asset_hash else None
+        eff_hash = (cleaned_state_hash or None) or inferred or installed_hash
         return EffectiveCatalogSelection(
             catalog_path=cp,
             catalog_source=CATALOG_SOURCE_USER,
@@ -382,7 +392,11 @@ def select_effective_catalog(
         )
 
     want_hash = state.local_asset_hash.strip().lower() if state.local_asset_hash else None
+    if want_hash == "":
+        want_hash = None
     if want_hash:
+        if not _HEX_HASH_RE.match(want_hash):
+            raise ValueError(f"invalid local_asset_hash (expected 16..=64 hex chars): {want_hash}")
         target_name = f"catalog_{want_hash}.bin"
         for rdir in roots.remote_catalog_dirs:
             cand = rdir / target_name
@@ -492,15 +506,20 @@ def _index_unity_cache(
                     if not bdir.is_dir(follow_symlinks=False):
                         continue
                     bname = bdir.name
+                    if bname.lower() == "temp":
+                        continue
                     try:
                         with os.scandir(bdir.path) as it2:
                             for hdir in it2:
                                 if not hdir.is_dir(follow_symlinks=False):
                                     continue
+                                hpath = pathlib.Path(hdir.path)
+                                if (hpath / "__lock").exists():
+                                    continue
                                 key = (bname, hdir.name.lower())
                                 if key in out:
                                     continue
-                                data_path = pathlib.Path(hdir.path) / "__data"
+                                data_path = hpath / "__data"
                                 try:
                                     st = data_path.stat()
                                     if data_path.is_file():
@@ -543,6 +562,38 @@ def _safe_stat(path: pathlib.Path) -> tuple[int | None, int | None]:
         return None, None
 
 
+def _index_sound_dirs(
+    install_sound_dir: pathlib.Path | None,
+    persistent_sound_dirs: Iterable[pathlib.Path],
+) -> dict[str, tuple[bool, str, pathlib.Path, int | None, int | None]]:
+    """Map uppercase Sound filename -> ``(is_install, raw_name, path, size, mtime_ns)``."""
+    out: dict[str, tuple[bool, str, pathlib.Path, int | None, int | None]] = {}
+
+    def _scan(d: pathlib.Path, is_install: bool) -> None:
+        if not d.is_dir():
+            return
+        try:
+            with os.scandir(d) as it:
+                for entry in it:
+                    if entry.is_file(follow_symlinks=False):
+                        upper = entry.name.upper()
+                        if upper in out:
+                            continue
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                            out[upper] = (is_install, entry.name, pathlib.Path(entry.path), st.st_size, st.st_mtime_ns)
+                        except OSError:
+                            out[upper] = (is_install, entry.name, pathlib.Path(entry.path), None, None)
+        except OSError:
+            pass
+
+    if install_sound_dir is not None:
+        _scan(install_sound_dir, True)
+    for pd in persistent_sound_dirs:
+        _scan(pathlib.Path(pd), False)
+    return out
+
+
 def resolve_bundle_sources(
     cat: Catalog,
     *,
@@ -559,14 +610,15 @@ def resolve_bundle_sources(
     Precedence of physical sources:
     1. ``installed``: ``<bundles_dir>/<bundle_file>``
     2. ``cached``: ``<unity_cache>/<bundle_name>/<hash>/__data``
-    3. ``fetched``: ``<fetched_cache>/<hash>.bundle`` or ``<fetched_cache>/<bundle_file>``
+    3. ``fetched``: ``<fetched_cache>/<hash>.bundle``, ``<fetched_cache>/<hash>``, or ``<fetched_cache>/<bundle_file>``
+    4. ``Sound/`` CRIWARE files matched via ``MD5(address).upper()``:
+       ``StreamingAssets/Sound`` -> ``installed``; ``persistentDataPath/Sound`` -> ``cached``.
 
     When absent from all local sources:
     * Non-remote InternalId -> ``missing``
     * Remote InternalId:
       - If ``local_assets_list.json`` is available and lists the file -> ``missing``
-        (also recorded in ``discrepancies`` as ``listed_local_not_on_disk``;
-        for Steam-shipped raw Sound/Movie entries, annotated with ``has_sound_file``).
+        (also recorded in ``discrepancies`` as ``listed_local_not_on_disk``).
       - Otherwise -> ``remote_only`` (not split by download tags).
     """
     roots = cache_roots or CacheRoots()
@@ -574,6 +626,13 @@ def resolve_bundle_sources(
     installed_map = _index_flat_dir(bdir)
     cached_map = _index_unity_cache(roots.unity_cache_dirs)
     fetched_map = _index_flat_dir(roots.fetched_cache_dir)
+
+    eff_sound_dir: pathlib.Path | None = pathlib.Path(sound_dir) if sound_dir is not None else None
+    if eff_sound_dir is None and game_root is not None:
+        cand_sound = pathlib.Path(game_root) / "HeavenBurnsRed_Data" / "StreamingAssets" / "Sound"
+        if cand_sound.is_dir():
+            eff_sound_dir = cand_sound
+    sound_map = _index_sound_dirs(eff_sound_dir, roots.persistent_sound_dirs)
 
     if local_assets is None:
         if load_local_list and game_root is not None:
@@ -585,6 +644,12 @@ def resolve_bundle_sources(
             )
 
     blocs: dict[str, Location] = cat.bundle_locations()
+    bundle_addrs: dict[str, list[str]] = {}
+    if sound_map:
+        for key, owners in cat.address_owner_bundles().items():
+            for o in owners:
+                bundle_addrs.setdefault(o, []).append(key)
+
     records: dict[str, BundleSourceRecord] = {}
     counts: dict[str, int] = {}
     remote_bundle_files: list[str] = []
@@ -607,6 +672,15 @@ def resolve_bundle_sources(
         mtime_ns: int | None = None
         availability: str
 
+        fetched_hit_name: str | None = None
+        if bfile in fetched_map:
+            fetched_hit_name = bfile
+        elif chash and chash != ZERO_HASH_HEX:
+            if f"{chash}.bundle" in fetched_map:
+                fetched_hit_name = f"{chash}.bundle"
+            elif chash in fetched_map:
+                fetched_hit_name = chash
+
         if bfile in installed_map:
             local_path, fsize, mtime_ns = installed_map[bfile]
             source_kind = "install"
@@ -617,17 +691,27 @@ def resolve_bundle_sources(
             source_kind = "cache"
             rel_path = f"{bname}/{chash}/__data"
             availability = AVAILABILITY_CACHED
-        elif (
-            (chash and chash != ZERO_HASH_HEX and f"{chash}.bundle" in fetched_map)
-            or bfile in fetched_map
-        ):
-            fname = f"{chash}.bundle" if (chash and f"{chash}.bundle" in fetched_map) else bfile
-            local_path, fsize, mtime_ns = fetched_map[fname]
+        elif fetched_hit_name is not None:
+            local_path, fsize, mtime_ns = fetched_map[fetched_hit_name]
             source_kind = "fetched"
-            rel_path = fname
+            rel_path = fetched_hit_name
             availability = AVAILABILITY_FETCHED
         else:
-            if not is_remote:
+            # Check Sound/ CRIWARE media match (`StreamingAssets/Sound` -> installed, `persistentDataPath/Sound` -> cached)
+            matched_sound = None
+            if sound_map:
+                for addr in bundle_addrs.get(bfile, ()):
+                    hit = sound_map.get(sound_file_hash_name(addr))
+                    if hit is not None:
+                        matched_sound = hit
+                        break
+            if matched_sound is not None:
+                is_inst, raw_name, spath, fsize, mtime_ns = matched_sound
+                local_path = spath
+                source_kind = "install" if is_inst else "cache"
+                rel_path = f"Sound/{raw_name}" if is_inst else f"persistent/Sound/{raw_name}"
+                availability = AVAILABILITY_INSTALLED if is_inst else AVAILABILITY_CACHED
+            elif not is_remote:
                 availability = AVAILABILITY_MISSING
             elif listed_local is True:
                 availability = AVAILABILITY_MISSING
@@ -661,30 +745,11 @@ def resolve_bundle_sources(
         )
         counts[availability] = counts.get(availability, 0) + 1
 
-    # Compute local_assets_list vs on-disk discrepancies when available
+    # Compute local_assets_list vs on-disk StandaloneWindows64 discrepancies when available
     discrepancies: list[RoutingDiscrepancy] = []
     if local_assets.available:
-        sound_names: set[str] = set()
-        if sound_dir is None and game_root is not None:
-            cand_sound = pathlib.Path(game_root) / "HeavenBurnsRed_Data" / "StreamingAssets" / "Sound"
-            if cand_sound.is_dir():
-                sound_dir = cand_sound
-        if sound_dir is not None and pathlib.Path(sound_dir).is_dir():
-            try:
-                with os.scandir(sound_dir) as it:
-                    sound_names = {e.name for e in it if e.is_file(follow_symlinks=False)}
-            except OSError:
-                sound_names = set()
-        # Only build address reverse map when there are actual listed-not-on-disk bundles
         on_disk_set = set(installed_map.keys())
-        need_addr_map = bool(sound_names) and any(
-            local_assets.contains(bf) and bf not in on_disk_set for bf in remote_bundle_files
-        )
-        bundle_addrs: dict[str, list[str]] = {}
-        if need_addr_map:
-            for key, owners in cat.address_owner_bundles().items():
-                for o in owners:
-                    bundle_addrs.setdefault(o, []).append(key)
+        sound_names = set(sound_map.keys())
         discrepancies = diff_routing_vs_disk(
             remote_bundle_files,
             on_disk_set,
