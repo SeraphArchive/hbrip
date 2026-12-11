@@ -403,6 +403,15 @@ def cmd_catalog(a):
 def cmd_browse(a):
     from .index_db import AssetIndexDB
 
+    def _parse_int_cursor(val: str | None, label: str) -> int:
+        if not val:
+            return 0
+        try:
+            return int(val)
+        except ValueError as exc:
+            raise SystemExit(f"hbrip browse: invalid --cursor {val!r} for {label}") from exc
+
+    sort_opt = getattr(a, "sort", "id_asc") or "id_asc"
     with AssetIndexDB(a.db, read_only=True) as db:
         if a.kind == "addresses":
             page = db.query_addresses(
@@ -412,24 +421,34 @@ def cmd_browse(a):
                 type_name=a.type_name,
                 availability=a.availability,
                 cursor=a.cursor,
-                sort=getattr(a, "sort", "id_asc") or "id_asc",
+                sort=sort_opt,
                 limit=a.limit,
             )
         elif a.kind == "bundles":
+            if sort_opt != "id_asc":
+                raise SystemExit(
+                    f"hbrip browse: --sort {sort_opt!r} is only supported for --kind addresses in Python CLI "
+                    "(use native `hbrip search --kind bundles --sort ...`)"
+                )
             page = db.query_bundles(
                 version_id=a.version_id,
                 availability=a.availability,
                 status=a.status,
                 name_glob=a.glob,
-                after_bundle_id=int(a.cursor or 0),
+                after_bundle_id=_parse_int_cursor(a.cursor, "bundles"),
                 limit=a.limit,
             )
         elif a.kind == "objects":
+            if sort_opt != "id_asc":
+                raise SystemExit(
+                    f"hbrip browse: --sort {sort_opt!r} is only supported for --kind addresses in Python CLI "
+                    "(use native `hbrip search --kind objects --sort ...`)"
+                )
             after_fid, after_pid = 0, None
             if a.cursor:
                 parts = str(a.cursor).split(":", 1)
-                after_fid = int(parts[0])
-                after_pid = int(parts[1]) if len(parts) > 1 else None
+                after_fid = _parse_int_cursor(parts[0], "objects")
+                after_pid = _parse_int_cursor(parts[1], "objects") if len(parts) > 1 else None
             page = db.query_objects(
                 bundle_id=a.bundle_id,
                 class_name=a.type_name,
@@ -439,10 +458,15 @@ def cmd_browse(a):
                 limit=a.limit,
             )
         elif a.kind == "media":
+            if sort_opt != "id_asc":
+                raise SystemExit(
+                    f"hbrip browse: --sort {sort_opt!r} is only supported for --kind addresses in Python CLI "
+                    "(use native `hbrip search --kind media --sort ...`)"
+                )
             page = db.query_media(
                 magic=a.type_name,
                 bank_glob=a.glob,
-                after_id=int(a.cursor or 0),
+                after_id=_parse_int_cursor(a.cursor, "media"),
                 limit=a.limit,
             )
         else:

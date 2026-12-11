@@ -108,13 +108,73 @@ fn build_agent(cfg: &CdnConfig) -> ureq::Agent {
         .build()
 }
 
-/// Safely replace `dst` with `tmp` on both Windows (where `rename` fails if `dst` exists) and POSIX.
+/// Atomically replace `dst` with `tmp` on both Windows (`MoveFileExW` with
+/// `MOVEFILE_REPLACE_EXISTING`) and POSIX (`fs::rename`), cleaning up `tmp` on error.
 fn replace_file_safely(tmp: &Path, dst: &Path) -> AssetResult<()> {
     #[cfg(windows)]
-    if dst.exists() {
-        let _ = fs::remove_file(dst);
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let src_w: Vec<u16> = tmp
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = dst
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        let _ = fs::remove_file(tmp);
+        Err(AssetError::io(format!(
+            "failed to commit {}: {err}",
+            dst.display()
+        )))
     }
-    fs::rename(tmp, dst).map_err(|e| AssetError::io(format!("failed to commit {}: {e}", dst.display())))
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp, dst).map_err(|e| {
+            let _ = fs::remove_file(tmp);
+            AssetError::io(format!("failed to commit {}: {e}", dst.display()))
+        })
+    }
+}
+
+fn is_any_cancelled(a: Option<&AtomicBool>, b: Option<&AtomicBool>) -> bool {
+    a.is_some_and(|c| c.load(Ordering::Relaxed)) || b.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+fn sleep_cancellable_pair(
+    dur: Duration,
+    cancel: Option<&AtomicBool>,
+    extra_stop: Option<&AtomicBool>,
+) -> AssetResult<()> {
+    let deadline = Instant::now() + dur;
+    while Instant::now() < deadline {
+        if is_any_cancelled(cancel, extra_stop) {
+            return Err(AssetError::cancelled("CDN fetch cancelled"));
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(rem.min(Duration::from_millis(50)));
+    }
+    Ok(())
+}
+
+fn sleep_cancellable(dur: Duration, cancel: Option<&AtomicBool>) -> AssetResult<()> {
+    sleep_cancellable_pair(dur, cancel, None)
 }
 
 /// Download a single verified bundle from CDN into `fetched_cache_dir`.
@@ -151,6 +211,33 @@ pub fn fetch_single_bundle_with_budget(
     target: &CdnFetchTarget,
     verify_unity_crc: bool,
     cancel: Option<&AtomicBool>,
+    cumulative_bytes: Option<&AtomicU64>,
+    crc_fallback: Option<CrcFallbackFn<'_>>,
+) -> AssetResult<CdnFetchedItem> {
+    fetch_single_bundle_inner(
+        cfg,
+        fetched_cache_dir,
+        channel,
+        asset_version,
+        target,
+        verify_unity_crc,
+        cancel,
+        None,
+        cumulative_bytes,
+        crc_fallback,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_single_bundle_inner(
+    cfg: &CdnConfig,
+    fetched_cache_dir: &Path,
+    channel: &str,
+    asset_version: &str,
+    target: &CdnFetchTarget,
+    verify_unity_crc: bool,
+    cancel: Option<&AtomicBool>,
+    extra_stop: Option<&AtomicBool>,
     cumulative_bytes: Option<&AtomicU64>,
     crc_fallback: Option<CrcFallbackFn<'_>>,
 ) -> AssetResult<CdnFetchedItem> {
@@ -245,10 +332,8 @@ pub fn fetch_single_bundle_with_budget(
 
     let copy_res: AssetResult<()> = (|| {
         loop {
-            if let Some(c) = cancel {
-                if c.load(Ordering::Relaxed) {
-                    return Err(AssetError::cancelled("CDN fetch cancelled during download"));
-                }
+            if is_any_cancelled(cancel, extra_stop) {
+                return Err(AssetError::cancelled("CDN fetch cancelled during download"));
             }
             let n = reader.read(&mut buf)?;
             if n == 0 {
@@ -273,7 +358,7 @@ pub fn fetch_single_bundle_with_budget(
                     Duration::from_secs_f64(total as f64 / cfg.max_bytes_per_sec as f64);
                 let elapsed = started.elapsed();
                 if expected > elapsed {
-                    std::thread::sleep(expected - elapsed);
+                    sleep_cancellable_pair(expected - elapsed, cancel, extra_stop)?;
                 }
             }
         }
@@ -415,6 +500,11 @@ pub fn fetch_bundles(
 
     let next_idx = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
+    // Split aggregate rate limit evenly across active workers so aggregate bandwidth stays bounded
+    let mut worker_cfg = cfg.clone();
+    if worker_cfg.max_bytes_per_sec > 0 && concurrency > 1 {
+        worker_cfg.max_bytes_per_sec = (worker_cfg.max_bytes_per_sec / (concurrency as u64)).max(1);
+    }
     let results: Vec<Mutex<Option<AssetResult<CdnFetchedItem>>>> =
         (0..req.targets.len()).map(|_| Mutex::new(None)).collect();
 
@@ -424,6 +514,7 @@ pub fn fetch_bundles(
             let stop_ref = &stop;
             let cum_ref = &cumulative;
             let res_ref = &results;
+            let wcfg = &worker_cfg;
             s.spawn(move || loop {
                 if stop_ref.load(Ordering::Relaxed) {
                     break;
@@ -438,14 +529,16 @@ pub fn fetch_bundles(
                 if idx >= req.targets.len() {
                     break;
                 }
-                let r = fetch_single_bundle_with_budget(
-                    cfg,
+                // Pass both external `cancel` and shared `stop_ref` so either cancels in-flight downloads promptly
+                let r = fetch_single_bundle_inner(
+                    wcfg,
                     fetched_cache_dir,
                     &req.channel,
                     &req.asset_version,
                     &req.targets[idx],
                     req.verify_unity_crc,
                     cancel,
+                    Some(stop_ref),
                     Some(cum_ref),
                     None,
                 );
@@ -566,7 +659,7 @@ pub fn fetch_historical_catalog_cancellable(
                     Duration::from_secs_f64(total as f64 / cfg.max_bytes_per_sec as f64);
                 let elapsed = started.elapsed();
                 if expected > elapsed {
-                    std::thread::sleep(expected - elapsed);
+                    sleep_cancellable(expected - elapsed, cancel)?;
                 }
             }
         }

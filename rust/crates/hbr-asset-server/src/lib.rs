@@ -413,7 +413,10 @@ pub fn read_rpc_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, 
     }
 
     let trimmed = first.trim();
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+    if trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || !trimmed.contains(':')
+    {
         return Ok(Some((trimmed.to_string(), FramingMode::Ndjson)));
     }
 
@@ -572,7 +575,18 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
         let (body, mode) = frame;
         *framing_hint.lock().unwrap() = mode;
 
-        if body.trim_start().starts_with('[') {
+        let raw_val: Value = match serde_json::from_str(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                let resp = JsonRpcResponse::parse_error(format!("invalid JSON: {e}"));
+                if let Ok(mut w) = shared_writer.lock() {
+                    let _ = write_rpc_frame(&mut *w, &resp, mode);
+                }
+                continue;
+            }
+        };
+
+        if raw_val.is_array() {
             let resp = JsonRpcResponse::invalid_request(
                 "JSON-RPC batch arrays are not supported; send individual request objects",
             );
@@ -582,18 +596,32 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
             continue;
         }
 
-        let req: JsonRpcRequest = match serde_json::from_str(&body) {
+        // Distinguish omitted `"id"` (notification -> no reply) from explicit `"id": null` (reply with `"id": null`)
+        let has_id_field = raw_val
+            .as_object()
+            .map(|m| m.contains_key("id"))
+            .unwrap_or(false);
+        let raw_id = raw_val.get("id").cloned();
+
+        let mut req: JsonRpcRequest = match serde_json::from_value(raw_val) {
             Ok(r) => r,
             Err(e) => {
-                let resp = JsonRpcResponse::parse_error(format!("invalid JSON-RPC request: {e}"));
+                let mut resp =
+                    JsonRpcResponse::invalid_request(format!("invalid JSON-RPC request: {e}"));
+                if has_id_field {
+                    resp.id = Some(raw_id.unwrap_or(Value::Null));
+                }
                 if let Ok(mut w) = shared_writer.lock() {
                     let _ = write_rpc_frame(&mut *w, &resp, mode);
                 }
                 continue;
             }
         };
+        if has_id_field && req.id.is_none() {
+            req.id = Some(Value::Null);
+        }
 
-        let is_notification = req.id.is_none();
+        let is_notification = !has_id_field;
         let (resp, shutdown) = match req.method.as_str() {
             "jobs/subscribe" if req.jsonrpc == "2.0" => {
                 let sid = sub_guard.subscribe(&shared_writer, &framing_hint);
@@ -750,6 +778,69 @@ mod tests {
         assert!(lines[1]["id"].is_null());
         assert_eq!(lines[2]["result"]["subscribed"], false);
         assert_eq!(lines[2]["result"]["was_subscribed"], true);
+        assert_eq!(lines[3]["result"]["shutting_down"], true);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_handles_malformed_ndjson_invalid_request_and_null_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "hbr_rpc_edge_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = AssetCoreConfig {
+            storage: StoragePaths::from_root(&dir),
+            worker_config: None,
+            ..Default::default()
+        };
+        let core = AssetCore::new(cfg).unwrap();
+
+        let input = concat!(
+            "not valid json at all\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"not_a_method\":true}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"system/hello\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"system/hello\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"system/shutdown\"}\n"
+        );
+        let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        struct SharedVec(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedVec {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        serve_stream(
+            core,
+            io::Cursor::new(input.as_bytes()),
+            SharedVec(Arc::clone(&out_buf)),
+            false,
+            None,
+        )
+        .unwrap();
+
+        let raw = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+        let lines: Vec<Value> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        // 4 replies: garbage -> -32700, invalid obj -> -32600 (id=7), notification -> NO reply,
+        // explicit id:null -> ok reply (id=null), shutdown -> ok reply (id=9)
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0]["error"]["code"], -32700);
+        assert!(lines[0]["id"].is_null());
+        assert_eq!(lines[1]["error"]["code"], -32600);
+        assert_eq!(lines[1]["id"], 7);
+        assert!(lines[2]["error"].is_null());
+        assert!(lines[2].get("id").is_some() && lines[2]["id"].is_null());
+        assert_eq!(lines[2]["result"]["protocol_version"], "1.0");
+        assert_eq!(lines[3]["id"], 9);
         assert_eq!(lines[3]["result"]["shutting_down"], true);
 
         let _ = std::fs::remove_dir_all(&dir);

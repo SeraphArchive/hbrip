@@ -9,7 +9,7 @@ pub mod components;
 pub mod history;
 pub mod jobs;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1311,17 +1311,28 @@ impl AssetCore {
         self.worker.add_allowed_root(cfg.storage.temp_dir.clone());
         self.worker.add_writable_root(cfg.storage.temp_dir.clone());
 
-        let mut staged_rel_files: Vec<String> = Vec::new();
+        let mut staged_entries: Vec<(PathBuf, String)> = Vec::new();
         let mut bundles_processed = 0usize;
         let total_items = plan.len() as u64;
 
         let stage_res: AssetResult<()> = (|| {
-            for item in &plan {
+            for (item_idx, item) in plan.iter().enumerate() {
                 if let Some(c) = cancel {
                     if c.load(Ordering::Relaxed) {
                         return Err(AssetError::cancelled("export cancelled"));
                     }
                 }
+                let item_stage_dir = staging_dir.join(format!("item_{item_idx}"));
+                fs::create_dir_all(&item_stage_dir)?;
+                let mut push_item_rel = {
+                    let mut seen_item_rels: HashSet<String> = HashSet::new();
+                    let stage_ref = item_stage_dir.clone();
+                    move |entries: &mut Vec<(PathBuf, String)>, rel: String| {
+                        if seen_item_rels.insert(rel.clone()) {
+                            entries.push((stage_ref.clone(), rel));
+                        }
+                    }
+                };
                 match item {
                     ExportPlanItem::Media(boxed) => {
                         let (asset, meta) = boxed.as_ref();
@@ -1389,9 +1400,9 @@ impl AssetCore {
                                 .and_then(|s| s.to_str())
                                 .unwrap_or("movie");
                             let target_parent = if stem_parent.is_empty() {
-                                staging_dir.clone()
+                                item_stage_dir.clone()
                             } else {
-                                safe_join_under(&staging_dir, &stem_parent)?
+                                safe_join_under(&item_stage_dir, &stem_parent)?
                             };
                             fs::create_dir_all(&target_parent)?;
                             let demux = demux_usm_to_ivf_and_audio(
@@ -1404,7 +1415,7 @@ impl AssetCore {
                             let ff_opt = find_external_tool("ffmpeg", None, &search_roots, Some("ffmpeg"));
                             if let Some(ff) = ff_opt {
                                 let mp4_rel = format!("{stem_rel}.mp4");
-                                let mp4_dst = safe_join_under(&staging_dir, &mp4_rel)?;
+                                let mp4_dst = safe_join_under(&item_stage_dir, &mp4_rel)?;
                                 if remux_usm_to_mp4(
                                     &ff,
                                     &demux.ivf_path,
@@ -1417,7 +1428,7 @@ impl AssetCore {
                                     if let Some(ap) = &demux.audio_path {
                                         let _ = fs::remove_file(ap);
                                     }
-                                    staged_rel_files.push(mp4_rel);
+                                    push_item_rel(&mut staged_entries, mp4_rel);
                                     bundles_processed += 1;
                                     if let Some(cb) = on_progress {
                                         cb(bundles_processed as u64, total_items);
@@ -1426,13 +1437,21 @@ impl AssetCore {
                                 }
                             }
                             if let Ok(rel) = canonicalize_strip_verbatim(&demux.ivf_path)
-                                .strip_prefix(&staging_dir)
+                                .strip_prefix(&item_stage_dir)
                             {
-                                staged_rel_files.push(rel.to_string_lossy().replace('\\', "/"));
+                                push_item_rel(
+                                    &mut staged_entries,
+                                    rel.to_string_lossy().replace('\\', "/"),
+                                );
                             }
                             if let Some(ap) = demux.audio_path {
-                                if let Ok(rel) = canonicalize_strip_verbatim(&ap).strip_prefix(&staging_dir) {
-                                    staged_rel_files.push(rel.to_string_lossy().replace('\\', "/"));
+                                if let Ok(rel) =
+                                    canonicalize_strip_verbatim(&ap).strip_prefix(&item_stage_dir)
+                                {
+                                    push_item_rel(
+                                        &mut staged_entries,
+                                        rel.to_string_lossy().replace('\\', "/"),
+                                    );
                                 }
                             }
                             bundles_processed += 1;
@@ -1473,7 +1492,7 @@ impl AssetCore {
                                         .map(|(a, _)| a)
                                         .unwrap_or(&base_rel);
                                     let fmt_low = audio_fmt.to_ascii_lowercase();
-                                    let wav_dir = safe_join_under(&staging_dir, stem_rel)?;
+                                    let wav_dir = safe_join_under(&item_stage_dir, stem_rel)?;
                                     fs::create_dir_all(&wav_dir)?;
                                     let wavs = decode_cri_audio_to_wavs(
                                         &vg,
@@ -1521,10 +1540,12 @@ impl AssetCore {
                                             wav_path
                                         };
                                         if let Ok(rel) = canonicalize_strip_verbatim(&final_audio)
-                                            .strip_prefix(&staging_dir)
+                                            .strip_prefix(&item_stage_dir)
                                         {
-                                            staged_rel_files
-                                                .push(rel.to_string_lossy().replace('\\', "/"));
+                                            push_item_rel(
+                                                &mut staged_entries,
+                                                rel.to_string_lossy().replace('\\', "/"),
+                                            );
                                         }
                                     }
                                     bundles_processed += 1;
@@ -1537,12 +1558,12 @@ impl AssetCore {
                         }
 
                         // Raw CRI stream export (.acb + paired .awb, .awb, or .usm)
-                        let dst = safe_join_under(&staging_dir, &base_rel)?;
+                        let dst = safe_join_under(&item_stage_dir, &base_rel)?;
                         if let Some(par) = dst.parent() {
                             fs::create_dir_all(par)?;
                         }
                         fs::copy(src_path, &dst)?;
-                        staged_rel_files.push(base_rel.clone());
+                        push_item_rel(&mut staged_entries, base_rel.clone());
 
                         if magic == "@UTF" {
                             if let Some(linked_awb) = meta
@@ -1557,12 +1578,12 @@ impl AssetCore {
                                     } else {
                                         format!("{base_rel}.awb")
                                     };
-                                    let awb_dst = safe_join_under(&staging_dir, &awb_rel)?;
+                                    let awb_dst = safe_join_under(&item_stage_dir, &awb_rel)?;
                                     if let Some(par) = awb_dst.parent() {
                                         fs::create_dir_all(par)?;
                                     }
                                     fs::copy(awb_p, &awb_dst)?;
-                                    staged_rel_files.push(awb_rel);
+                                    push_item_rel(&mut staged_entries, awb_rel);
                                 }
                             }
                         }
@@ -1583,9 +1604,9 @@ impl AssetCore {
                                 .file_name()
                                 .and_then(|s| s.to_str())
                                 .unwrap_or("bundle.bin");
-                            let dst = safe_join_under(&staging_dir, fname)?;
+                            let dst = safe_join_under(&item_stage_dir, fname)?;
                             fs::copy(target_path, &dst)?;
-                            staged_rel_files.push(fname.to_string());
+                            push_item_rel(&mut staged_entries, fname.to_string());
                             bundles_processed += 1;
                             if let Some(cb) = on_progress {
                                 cb(bundles_processed as u64, total_items);
@@ -1622,7 +1643,7 @@ impl AssetCore {
                             serde_json::json!({
                                 "target_bundle": target_path.to_string_lossy(),
                                 "dep_bundles": dep_paths,
-                                "staging_dir": staging_dir.to_string_lossy(),
+                                "staging_dir": item_stage_dir.to_string_lossy(),
                                 "types": req.types,
                                 "path_glob": effective_glob,
                                 "internal_id": effective_iid,
@@ -1641,7 +1662,7 @@ impl AssetCore {
                             for f in arr {
                                 if let Some(s) = f.as_str() {
                                     let rel = s.replace('\\', "/");
-                                    if safe_join_under(&staging_dir, &rel).is_ok() {
+                                    if safe_join_under(&item_stage_dir, &rel).is_ok() {
                                         batch_rels.push(rel);
                                     }
                                 }
@@ -1650,7 +1671,7 @@ impl AssetCore {
                             for f in arr {
                                 if let Some(s) = f.as_str() {
                                     let norm_p = canonicalize_strip_verbatim(Path::new(s));
-                                    if let Ok(rel) = norm_p.strip_prefix(&staging_dir) {
+                                    if let Ok(rel) = norm_p.strip_prefix(&item_stage_dir) {
                                         batch_rels.push(rel.to_string_lossy().replace('\\', "/"));
                                     }
                                 }
@@ -1706,7 +1727,7 @@ impl AssetCore {
                                     for rel in &cri_rels {
                                         let low = rel.to_ascii_lowercase();
                                         // Prefer decoding from `.acb` (pairing sibling `.awb` if present); decode standalone `.awb` only if no sibling `.acb`
-                                        let full = safe_join_under(&staging_dir, rel)?;
+                                        let full = safe_join_under(&item_stage_dir, rel)?;
                                         if low.ends_with(".awb") && full.with_extension("acb").is_file() {
                                             continue;
                                         }
@@ -1720,7 +1741,7 @@ impl AssetCore {
                                             .rsplit_once('.')
                                             .map(|(a, _)| a)
                                             .unwrap_or(rel);
-                                        let out_wav_dir = safe_join_under(&staging_dir, stem_rel)?;
+                                        let out_wav_dir = safe_join_under(&item_stage_dir, stem_rel)?;
                                         fs::create_dir_all(&out_wav_dir)?;
                                         let wavs = decode_cri_audio_to_wavs(
                                             &vg,
@@ -1746,7 +1767,7 @@ impl AssetCore {
                                                 wav_p
                                             };
                                             if let Ok(trel) = canonicalize_strip_verbatim(&fin)
-                                                .strip_prefix(&staging_dir)
+                                                .strip_prefix(&item_stage_dir)
                                             {
                                                 transcoded_rels
                                                     .push(trel.to_string_lossy().replace('\\', "/"));
@@ -1758,7 +1779,9 @@ impl AssetCore {
                             }
                         }
 
-                        staged_rel_files.extend(batch_rels);
+                        for rel in batch_rels {
+                            push_item_rel(&mut staged_entries, rel);
+                        }
                         bundles_processed += 1;
                         if let Some(cb) = on_progress {
                             cb(bundles_processed as u64, total_items);
@@ -1774,15 +1797,33 @@ impl AssetCore {
             return Err(e);
         }
 
-        // Phase 3: Commit from staging -> output_dir with traversal guard & conflict policy
+        // Phase 3: Commit from per-item staging -> output_dir with traversal guard & conflict policy
         fs::create_dir_all(&out_dir)?;
         let mut final_exported = Vec::new();
         let mut skipped = Vec::new();
 
         let commit_res: AssetResult<()> = (|| {
             if req.conflict == ConflictPolicy::Error {
-                for rel in &staged_rel_files {
+                let mut seen_dsts: HashSet<String> = HashSet::new();
+                for (_item_stage_dir, rel) in &staged_entries {
                     let dst = safe_join_under(&out_dir, rel)?;
+                    let dst_key = {
+                        let s = dst.to_string_lossy().replace('\\', "/");
+                        #[cfg(windows)]
+                        {
+                            s.to_ascii_lowercase()
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            s
+                        }
+                    };
+                    if !seen_dsts.insert(dst_key) {
+                        return Err(AssetError::conflict(format!(
+                            "conflicting export destination within batch: {} (set conflict policy overwrite/skip/rename)",
+                            dst.display()
+                        )));
+                    }
                     if dst.exists() {
                         return Err(AssetError::conflict(format!(
                             "destination file already exists: {} (set conflict policy overwrite/skip/rename)",
@@ -1792,8 +1833,8 @@ impl AssetCore {
                 }
             }
 
-            for rel in &staged_rel_files {
-                let src = safe_join_under(&staging_dir, rel)?;
+            for (item_stage_dir, rel) in &staged_entries {
+                let src = safe_join_under(item_stage_dir, rel)?;
                 if !src.is_file() {
                     continue;
                 }
