@@ -1,0 +1,12 @@
+[package]
+name = "hbr-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CRIWARE @UTF/ACB/AWB/USM metadata parser, ACB/AWB pairing, and optional external decoder integration"
+
+[dependencies]
+hbr-asset-types = { path = "../hbr-asset-types" }
+md-5 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

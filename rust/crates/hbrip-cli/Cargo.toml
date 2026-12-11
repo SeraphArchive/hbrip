@@ -1,0 +1,19 @@
+[package]
+name = "hbrip-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Rust CLI for hbrip with zero-Python L0/index/RPC paths and legacy CLI compatibility"
+
+[[bin]]
+name = "hbrip"
+path = "src/main.rs"
+
+[dependencies]
+hbr-asset-core = { path = "../hbr-asset-core" }
+hbr-asset-types = { path = "../hbr-asset-types" }
+hbr-masterdata = { path = "../hbr-masterdata" }
+hbr-media = { path = "../hbr-media" }
+hbr-asset-server = { path = "../hbr-asset-server" }
+hbr-unity-backend = { path = "../hbr-unity-backend" }
+serde_json = "1"

@@ -1,0 +1,21 @@
+[package]
+name = "hbr-asset-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "JSON-RPC 2.0 local asset server supporting stdio and Windows Named Pipe / Unix Socket shared daemon modes"
+
+[dependencies]
+hbr-asset-core = { path = "../hbr-asset-core" }
+hbr-asset-types = { path = "../hbr-asset-types" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_Security",
+] }

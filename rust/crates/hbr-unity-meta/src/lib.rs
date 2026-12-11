@@ -38,6 +38,13 @@ pub fn scan_bundle(path: &Path) -> Result<BundleScanOutput> {
     })
 }
 
+/// Verify a UnityFS bundle's uncompressed block stream CRC32 against the
+/// catalog's `AssetBundleRequestOptions.Crc` value using bounded memory.
+pub fn compute_bundle_crc32(path: &Path) -> Result<u32> {
+    let mut archive = UnityFsArchive::open(path)?;
+    archive.compute_decompressed_crc32()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

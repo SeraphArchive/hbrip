@@ -596,4 +596,28 @@ impl UnityFsArchive {
         }
         Ok(out)
     }
+
+    /// Stream every storage block in order with bounded memory and compute the
+    /// standard IEEE CRC32 over the decompressed block stream.
+    ///
+    /// Empirically verified against HBR Addressables bundles: Unity's
+    /// `AssetBundleRequestOptions.Crc` matches this uncompressed-block CRC32.
+    pub fn compute_decompressed_crc32(&mut self) -> Result<u32> {
+        let mut hasher = crc32fast::Hasher::new();
+        let count = self.blocks.len();
+        for bidx in 0..count {
+            let blk = &self.blocks[bidx];
+            self.file.seek(SeekFrom::Start(blk.compressed_offset))?;
+            let mut comp = vec![0u8; blk.compressed_size as usize];
+            self.file.read_exact(&mut comp)?;
+            let raw = decompress_block(
+                &comp,
+                blk.uncompressed_size as usize,
+                blk.flags as u32,
+                MAX_SINGLE_BLOCK_UNCOMPRESSED,
+            )?;
+            hasher.update(&raw);
+        }
+        Ok(hasher.finalize())
+    }
 }

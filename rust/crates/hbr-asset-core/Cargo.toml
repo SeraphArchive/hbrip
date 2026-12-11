@@ -1,0 +1,21 @@
+[package]
+name = "hbr-asset-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared hbrip asset service core: AssetRepository, dependency closure, preview/export, CDN fetcher, jobs, and component manager"
+
+[dependencies]
+hbr-asset-index = { path = "../hbr-asset-index" }
+hbr-asset-types = { path = "../hbr-asset-types" }
+hbr-catalog = { path = "../hbr-catalog" }
+hbr-masterdata = { path = "../hbr-masterdata" }
+hbr-media = { path = "../hbr-media" }
+hbr-story-data = { path = "../hbr-story-data" }
+hbr-unity-backend = { path = "../hbr-unity-backend" }
+hbr-unity-meta = { path = "../hbr-unity-meta" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ureq = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }

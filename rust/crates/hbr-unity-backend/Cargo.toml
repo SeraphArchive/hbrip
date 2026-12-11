@@ -1,0 +1,11 @@
+[package]
+name = "hbr-unity-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Persistent Python UnityPy Worker protocol client and process supervisor for hbrip"
+
+[dependencies]
+hbr-asset-types = { path = "../hbr-asset-types" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

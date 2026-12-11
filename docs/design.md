@@ -147,3 +147,36 @@ evidence: a successful process exit alone does not establish complete asset pari
 Media defaults to Opus audio and losslessly remuxed video. `mediacat.py` maps bank
 prefixes and movie tags into semantic categories with a prefix fallback. Optional
 media executables are located externally; see [releasing](releasing.md).
+
+## Rust asset-core, Worker, and RPC service
+
+The Rust workspace under `rust/` provides the shared native asset library, CLI,
+and local JSON-RPC 2.0 service while preserving legacy Python pipelines:
+
+- `hbr-asset-types`, `hbr-catalog`, `hbr-unity-meta`, and `hbr-asset-index`:
+  shared domain identifiers (with signed 64-bit `path_id` serialized as decimal
+  strings), L0 Addressables v2 parsing and effective catalog selection, bounded
+  UnityFS/SerializedFile scanning + streaming uncompressed CRC32 verification,
+  and normalized SQLite v2 storage with single-writer locking and read-only
+  snapshot access.
+- `hbr-masterdata`, `hbr-media`, and `hbr-story-data`: pure-Rust MasterBin
+  decryption/MemoryPack querying/diffing, CRIWARE `@UTF`/ACB/AWB/USM inspection
+  and pairing, and HBR Lua decryption with asset-reference extraction.
+- `hbr-unity-backend` + `backends/unitypy/worker.py`: lazily spawned persistent
+  Python UnityPy Worker using versioned NDJSON control messages, stderr log
+  isolation, root-path allowlisting, bounded environment caching, crash restart,
+  and controlled temp-file handoff for previews and exports.
+- `hbr-asset-core`: implements `AssetRepository`, strict all-or-nothing
+  dependency closure checks (`remote_only`/`load_failed` returns `unavailable`
+  with missing items and produces no partial export), staging-then-atomic-commit
+  exports with path-traversal and game-directory write guards, L2 LRU preview
+  cache, offline SHA-256 component installation, and opt-in HTTPS CDN fetch
+  (disabled by default, verified against catalog `BundleSize` and UnityFS CRC32,
+  written only to hbrip's fetched cache).
+- `hbr-asset-server`: JSON-RPC 2.0 service over stdio (NDJSON and
+  `Content-Length` framing) and local shared IPC (Windows Named Pipe / Unix
+  Domain Socket).
+- `hbrip-cli` (`hbrip` binary): fast zero-Python paths for `--help`, `discover`,
+  `catalog`, `search`, `metadata`, `index`, `versions`, `masterdata`, `media`,
+  `cdn`, `server`, and `components`, plus transparent delegation for legacy
+  plain and `advanced` batch commands.

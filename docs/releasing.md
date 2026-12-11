@@ -59,14 +59,23 @@ dictionary and the MasterBin schema when changing collection rules.
 
 ## Package contents
 
-`build.py` checks public source, runs tests, builds `hbrip.spec`, exercises plain
-and advanced help, and runs a frozen dependency/schema check. It packages only
-`hbrip.exe`, README, project LICENSE and dependency notices/inventory. Outputs:
+`build.py` checks public source, runs tests, and supports split native packaging
+(`--mode split`, the default) as well as `--mode core`, `--mode worker`, and
+`--mode legacy-onefile`:
 
 ```text
-dist/releases/hbrip-<version>-windows-x64.zip
-dist/releases/hbrip-<version>-windows-x64.zip.sha256
+dist/releases/hbrip-<version>-windows-x64-core.zip
+dist/releases/hbrip-<version>-windows-x64-core.zip.sha256
+dist/releases/hbrip-worker-unitypy-<version>-windows-x64.zip
+dist/releases/hbrip-worker-unitypy-<version>-windows-x64.zip.sha256
 ```
+
+The core archive contains the native Rust `hbrip.exe` and `hbr-unity-meta.exe`
+binaries, MasterBin schema, README and LICENSE. The optional worker archive is a
+directory-based PyInstaller distribution (`hbrip-worker.spec`) with upstream
+notices and a `component.json` SHA-256 manifest that can be installed offline
+with `hbrip components install <archive>`. `--mode legacy-onefile` retains the
+single-file PyInstaller bundle (`hbrip-<version>-windows-x64.zip`).
 
 The build collects installed distribution notices, including vendored notices,
 plus Python's license and PyInstaller's bootloader license. Use a dedicated locked

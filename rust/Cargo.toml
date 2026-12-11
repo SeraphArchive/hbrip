@@ -1,6 +1,16 @@
 [workspace]
 members = [
+    "crates/hbr-asset-types",
     "crates/hbr-unity-meta",
+    "crates/hbr-catalog",
+    "crates/hbr-asset-index",
+    "crates/hbr-masterdata",
+    "crates/hbr-media",
+    "crates/hbr-story-data",
+    "crates/hbr-unity-backend",
+    "crates/hbr-asset-core",
+    "crates/hbr-asset-server",
+    "crates/hbrip-cli",
 ]
 resolver = "2"
 

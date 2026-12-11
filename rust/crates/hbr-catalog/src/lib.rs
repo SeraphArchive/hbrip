@@ -1,0 +1,25 @@
+//! Pure-Rust L0 Addressables v2 binary catalog parser, effective catalog
+//! selector, installation/cache discovery, and bundle source availability
+//! resolver.
+
+pub mod discovery;
+pub mod local_assets;
+pub mod parser;
+pub mod sources;
+
+pub use discovery::{
+    discover_installations, find_asset_bundle_cache, find_game_from_start,
+    read_steam_build_id, read_windows_playerprefs_state, stable_installation_id,
+};
+pub use local_assets::{
+    decrypt_local_assets_bytes, encrypt_local_assets_json, LocalAssetsListResult,
+};
+pub use parser::{
+    internal_id_basename, AbroInfo, Catalog, CatalogBundleEntry, CatalogKey, CatalogLocation,
+    DecodedAddress,
+};
+pub use sources::{
+    compute_bundle_identity, discover_cache_roots, read_settings_catalog_info,
+    resolve_bundle_sources, select_effective_catalog, BundleResolutionReport, BundleSourceRecord,
+    CacheRoots, EffectiveCatalogSelection,
+};
