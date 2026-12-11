@@ -2080,6 +2080,30 @@ impl AssetIndexDb {
             binds.push(format!("{l}/%").into());
             p_idx += 4;
         }
+        if let Some(avail) = q.availability {
+            match avail {
+                Availability::Installed => {
+                    sql.push_str(&format!(" AND source = ?{p_idx}"));
+                    binds.push("install".to_string().into());
+                    p_idx += 1;
+                }
+                Availability::Cached => {
+                    sql.push_str(&format!(" AND source = ?{p_idx}"));
+                    binds.push("persistent".to_string().into());
+                    p_idx += 1;
+                }
+                _ => {
+                    return Ok(AssetPage {
+                        kind: QueryKind::Media,
+                        items: Vec::new(),
+                        next_cursor: None,
+                        total: Some(0),
+                        limit,
+                        coverage: cov,
+                    });
+                }
+            }
+        }
         if let Some(tn) = &q.asset_type {
             sql.push_str(&format!(" AND LOWER(COALESCE(td.name,'')) LIKE ?{p_idx} ESCAPE '\\'"));
             binds.push(format!("%{}%", escape_like(&tn.to_lowercase())).into());
@@ -2648,6 +2672,30 @@ impl AssetIndexDb {
             }
         }
 
+        if let Some(avail) = q.availability {
+            match avail {
+                Availability::Installed => {
+                    sql.push_str(&format!(" AND source = ?{p_idx}"));
+                    binds.push("install".to_string().into());
+                    p_idx += 1;
+                }
+                Availability::Cached => {
+                    sql.push_str(&format!(" AND source = ?{p_idx}"));
+                    binds.push("persistent".to_string().into());
+                    p_idx += 1;
+                }
+                _ => {
+                    return Ok(AssetPage {
+                        kind: QueryKind::Media,
+                        items: Vec::new(),
+                        next_cursor: None,
+                        total: Some(0),
+                        limit,
+                        coverage: cov,
+                    });
+                }
+            }
+        }
         if let Some(tn) = &q.asset_type {
             sql.push_str(&format!(" AND magic = ?{p_idx}"));
             binds.push(tn.clone().into());
@@ -3176,105 +3224,129 @@ impl AssetIndexDb {
             }
         }
 
-        // Direct O(1) on-disk fallback via StreamingAssets/Sound/<MD5(key).upper()> even before `index_sound_dir` runs
-        let sample_install_bundle: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT abs_path FROM local_file WHERE source = 'install' LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(map_sql_err)?;
-        if let Some(sample) = sample_install_bundle {
-            let sp = Path::new(&sample);
-            // Handle both `StreamingAssets/aa/StandaloneWindows64/<file>` and `StreamingAssets/Sound/<file>`
-            let sound_dir_opt = if sp
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .map(|s| s.eq_ignore_ascii_case("Sound"))
-                .unwrap_or(false)
-            {
-                sp.parent().map(Path::to_path_buf)
-            } else {
-                sp.parent()
-                    .and_then(Path::parent)
-                    .and_then(Path::parent)
-                    .map(|sa| sa.join("Sound"))
-            };
-            if let Some(sound_dir) = sound_dir_opt {
-                let cand = sound_dir.join(&hash_name);
-                if cand.is_file() {
-                    if let Ok(info) = inspect_media_file(&cand, false) {
-                        if info.kind != CriKind::Unknown {
-                            let mut details = BTreeMap::new();
-                            details.insert(
-                                "magic".to_string(),
-                                serde_json::Value::String(info.magic.clone()),
-                            );
-                            details.insert(
-                                "backed_by_sound_dir".to_string(),
-                                serde_json::Value::Bool(true),
-                            );
-                            details.insert(
-                                "catalog_address".to_string(),
-                                serde_json::Value::String(key.to_string()),
-                            );
-                            if let Some(acb) = &info.acb {
-                                if let Some(b) = &acb.bank_name {
-                                    details.insert(
-                                        "bank_name".to_string(),
-                                        serde_json::Value::String(b.clone()),
-                                    );
-                                }
-                                if !acb.cue_names.is_empty() {
-                                    if let Ok(v) = serde_json::to_value(&acb.cue_names) {
-                                        details.insert("cues".to_string(), v);
-                                    }
-                                }
-                                // Resolve linked AWB by StreamAwbHash MD5 via `media_file` or sibling `.awb` key
-                                if let Some(md5) = &acb.stream_awb_md5 {
-                                    let linked: Option<String> = self
-                                        .conn
-                                        .query_row(
-                                            "SELECT abs_path FROM media_file WHERE content_md5 = ?1 LIMIT 1",
-                                            params![md5],
-                                            |r| r.get(0),
-                                        )
-                                        .optional()
-                                        .map_err(map_sql_err)?;
-                                    let linked_path = linked.or_else(|| {
-                                        let awb_key = key.strip_suffix(".acb").map(|p| format!("{p}.awb"))?;
-                                        let awb_cand = sound_dir.join(sound_file_hash_name(&awb_key));
-                                        awb_cand.is_file().then(|| awb_cand.to_string_lossy().into_owned())
-                                    });
-                                    if let Some(la) = linked_path {
-                                        details.insert(
-                                            "linked_awb_path".to_string(),
-                                            serde_json::Value::String(la),
-                                        );
-                                    }
+        // Direct O(1) on-disk fallback via local_file (StreamingAssets/Sound or persistent/Sound)
+        // even before `index_sound_dir` runs.
+        let mut sound_dirs: Vec<(PathBuf, Availability)> = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT source, abs_path FROM local_file
+                     WHERE relative_path LIKE 'Sound/%' OR relative_path LIKE 'persistent/Sound/%'
+                        OR source = 'install'
+                     GROUP BY source
+                     ORDER BY CASE source WHEN 'install' THEN 0 WHEN 'cache' THEN 1 ELSE 2 END",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(map_sql_err)?;
+            for item in rows {
+                let (src, sample) = item.map_err(map_sql_err)?;
+                let sp = Path::new(&sample);
+                let sound_dir_opt = if sp
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("Sound"))
+                    .unwrap_or(false)
+                {
+                    sp.parent().map(Path::to_path_buf)
+                } else if src == "install" {
+                    sp.parent()
+                        .and_then(Path::parent)
+                        .and_then(Path::parent)
+                        .map(|sa| sa.join("Sound"))
+                } else {
+                    None
+                };
+                if let Some(sdir) = sound_dir_opt {
+                    let av = if src == "cache" || src == "persistent" {
+                        Availability::Cached
+                    } else {
+                        Availability::Installed
+                    };
+                    sound_dirs.push((sdir, av));
+                }
+            }
+        }
+        for (sound_dir, cand_avail) in &sound_dirs {
+            let cand = sound_dir.join(&hash_name);
+            if cand.is_file() {
+                if let Ok(info) = inspect_media_file(&cand, false) {
+                    if info.kind != CriKind::Unknown {
+                        let mut details = BTreeMap::new();
+                        details.insert(
+                            "magic".to_string(),
+                            serde_json::Value::String(info.magic.clone()),
+                        );
+                        details.insert(
+                            "backed_by_sound_dir".to_string(),
+                            serde_json::Value::Bool(true),
+                        );
+                        details.insert(
+                            "catalog_address".to_string(),
+                            serde_json::Value::String(key.to_string()),
+                        );
+                        if let Some(acb) = &info.acb {
+                            if let Some(b) = &acb.bank_name {
+                                details.insert(
+                                    "bank_name".to_string(),
+                                    serde_json::Value::String(b.clone()),
+                                );
+                            }
+                            if !acb.cue_names.is_empty() {
+                                if let Ok(v) = serde_json::to_value(&acb.cue_names) {
+                                    details.insert("cues".to_string(), v);
                                 }
                             }
-                            return Ok(Some(AssetMetadata {
-                                asset_ref: asset.clone(),
-                                availability: Availability::Installed,
-                                index_status: "indexed".to_string(),
-                                asset_type: Some(info.magic),
-                                internal_id: Some(hash_name),
-                                bundle_file: None,
-                                bundle_name: None,
-                                content_hash: None,
-                                local_path: Some(cand.to_string_lossy().into_owned()),
-                                bundle_size: info.size,
-                                crc: 0,
-                                dependencies: Vec::new(),
-                                objects: Vec::new(),
-                                details,
-                                coverage: cov,
-                            }));
+                            // Resolve linked AWB by StreamAwbHash MD5 via `media_file` or sibling `.awb` key
+                            if let Some(md5) = &acb.stream_awb_md5 {
+                                let linked: Option<String> = self
+                                    .conn
+                                    .query_row(
+                                        "SELECT abs_path FROM media_file WHERE content_md5 = ?1 LIMIT 1",
+                                        params![md5],
+                                        |r| r.get(0),
+                                    )
+                                    .optional()
+                                    .map_err(map_sql_err)?;
+                                let linked_path = linked.or_else(|| {
+                                    let awb_key = key.strip_suffix(".acb").map(|p| format!("{p}.awb"))?;
+                                    let awb_h = sound_file_hash_name(&awb_key);
+                                    for (sd, _) in &sound_dirs {
+                                        let awb_cand = sd.join(&awb_h);
+                                        if awb_cand.is_file() {
+                                            return Some(awb_cand.to_string_lossy().into_owned());
+                                        }
+                                    }
+                                    None
+                                });
+                                if let Some(la) = linked_path {
+                                    details.insert(
+                                        "linked_awb_path".to_string(),
+                                        serde_json::Value::String(la),
+                                    );
+                                }
+                            }
                         }
+                        return Ok(Some(AssetMetadata {
+                            asset_ref: asset.clone(),
+                            availability: *cand_avail,
+                            index_status: "indexed".to_string(),
+                            asset_type: Some(info.magic),
+                            internal_id: Some(hash_name),
+                            bundle_file: None,
+                            bundle_name: None,
+                            content_hash: None,
+                            local_path: Some(cand.to_string_lossy().into_owned()),
+                            bundle_size: info.size,
+                            crc: 0,
+                            dependencies: Vec::new(),
+                            objects: Vec::new(),
+                            details,
+                            coverage: cov,
+                        }));
                     }
                 }
             }
@@ -4047,12 +4119,20 @@ impl AssetIndexDb {
         })
     }
 
-    /// Execute WAL truncate + `VACUUM` only when reclaimable space meets threshold (02 §5).
+    /// Execute WAL truncate + `VACUUM` only when reclaimable space meets threshold AND
+    /// available disk space is at least `2 * db_size` (02 §5, matching Python).
     pub fn vacuum_if_safe(&mut self, min_reclaimable_bytes: u64) -> AssetResult<bool> {
         self.ensure_writable()?;
         let stats = self.space_stats()?;
         if stats.reclaimable_bytes < min_reclaimable_bytes {
             return Ok(false);
+        }
+        if let Some(parent) = self.path.parent() {
+            if let Some(free_bytes) = available_disk_bytes(parent) {
+                if free_bytes < stats.total_bytes.saturating_mul(2) {
+                    return Ok(false);
+                }
+            }
         }
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         self.conn.execute_batch("VACUUM;").map_err(map_sql_err)?;
@@ -4215,14 +4295,19 @@ impl AssetIndexDb {
                             if let Some(m) = &reused.content_md5 {
                                 awb_by_md5.insert(m.clone(), reused.abs_path.clone());
                             }
-                        } else if reused.magic == "@UTF"
-                            && reused.linked_awb_path.is_none()
-                            && reused.stream_awb_md5.is_none()
-                        {
-                            // Lightweight re-parse only for legacy rows that lacked `stream_awb_md5`
-                            if let Ok(info) = inspect_media_file(&p, false) {
-                                reused.stream_awb_md5 =
-                                    info.acb.and_then(|a| a.stream_awb_md5);
+                        } else if reused.magic == "@UTF" {
+                            // Clear stale linked_awb_path if the previously linked AWB vanished on disk
+                            if let Some(la) = &reused.linked_awb_path {
+                                if !Path::new(la).is_file() {
+                                    reused.linked_awb_path = None;
+                                }
+                            }
+                            if reused.stream_awb_md5.is_none() {
+                                // Lightweight re-parse only for legacy rows that lacked `stream_awb_md5`
+                                if let Ok(info) = inspect_media_file(&p, false) {
+                                    reused.stream_awb_md5 =
+                                        info.acb.and_then(|a| a.stream_awb_md5);
+                                }
                             }
                         }
                         rows_to_upsert.push(reused);
@@ -4269,6 +4354,13 @@ impl AssetIndexDb {
             if let Some(s_md5) = &row.stream_awb_md5 {
                 if let Some(awb_path) = awb_by_md5.get(s_md5) {
                     row.linked_awb_path = Some(awb_path.clone());
+                } else if row
+                    .linked_awb_path
+                    .as_deref()
+                    .map(|p| !Path::new(p).is_file())
+                    .unwrap_or(false)
+                {
+                    row.linked_awb_path = None;
                 }
             }
         }
@@ -4287,7 +4379,7 @@ impl AssetIndexDb {
                         mtime_ns = excluded.mtime_ns,
                         bank_name = COALESCE(excluded.bank_name, media_file.bank_name),
                         cue_names_json = COALESCE(excluded.cue_names_json, media_file.cue_names_json),
-                        linked_awb_path = COALESCE(excluded.linked_awb_path, media_file.linked_awb_path),
+                        linked_awb_path = excluded.linked_awb_path,
                         catalog_address = COALESCE(excluded.catalog_address, media_file.catalog_address),
                         content_md5 = COALESCE(excluded.content_md5, media_file.content_md5),
                         stream_awb_md5 = COALESCE(excluded.stream_awb_md5, media_file.stream_awb_md5)",
@@ -4601,6 +4693,55 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     Some((md.len(), mtime))
 }
 
+fn available_disk_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let path_w: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free_avail: u64 = 0;
+        let mut total: u64 = 0;
+        let mut total_free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                path_w.as_ptr(),
+                &mut free_avail,
+                &mut total,
+                &mut total_free,
+            )
+        };
+        if ok != 0 {
+            Some(free_avail)
+        } else {
+            None
+        }
+    }
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("df")
+            .arg("-kP")
+            .arg(dir)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = text.lines().nth(1)?;
+        let avail_kib: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
+        Some(avail_kib.saturating_mul(1024))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4845,6 +4986,43 @@ mod tests {
             })
             .unwrap();
         assert!(unknown.items.is_empty());
+
+        // Verify media availability filter (`Installed` -> install, `Cached` -> persistent, `RemoteOnly` -> empty)
+        db.conn
+            .execute(
+                "INSERT INTO media_file(installation_id, source, relative_path, abs_path, magic, size, mtime_ns, bank_name)
+                 VALUES('inst1', 'persistent', 'P1', 'P1', '@UTF', 200, 2, 'Bank_Persistent')",
+                [],
+            )
+            .unwrap();
+        let media_inst = db
+            .query(&AssetQuery {
+                kind: QueryKind::Media,
+                availability: Some(Availability::Installed),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(media_inst.items.len(), 4);
+        let media_cached = db
+            .query(&AssetQuery {
+                kind: QueryKind::Media,
+                availability: Some(Availability::Cached),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(media_cached.items.len(), 1);
+        assert_eq!(media_cached.items[0].availability, Some(Availability::Cached));
+        let media_remote = db
+            .query(&AssetQuery {
+                kind: QueryKind::Media,
+                availability: Some(Availability::RemoteOnly),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(media_remote.items.is_empty());
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);

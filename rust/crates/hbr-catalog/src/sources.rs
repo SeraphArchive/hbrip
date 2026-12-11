@@ -587,7 +587,10 @@ pub fn resolve_bundle_sources_with_sound(
 
     for (bfile, entry) in cat.bundles() {
         let abro = entry.abro.as_ref();
-        let bname = abro.and_then(|a| a.bundle_name.clone());
+        let bname = abro
+            .and_then(|a| a.bundle_name.as_deref())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let chash = abro.map(|a| a.hash.clone());
         let crc = abro.map(|a| a.crc).unwrap_or(0);
         let csize = abro.map(|a| a.bundle_size).unwrap_or(0);
@@ -620,15 +623,16 @@ pub fn resolve_bundle_sources_with_sound(
             relative_path = Some(format!("StandaloneWindows64/{bfile}"));
             file_size = *sz;
             mtime_ns = *mt;
-        } else if let (Some(bn), Some(h)) = (&bname, &chash) {
+        } else if let Some(h) = &chash {
             let hlow = h.to_ascii_lowercase();
             if hlow != ZERO_HASH_HEX {
-                let key = (bn.clone(), hlow.clone());
+                // Match Python hbrip/sources.py: fall back to logical_name (bfile) when bundle_name is absent
+                let key = (logical_name.clone(), hlow.clone());
                 if let Some((p, sz, mt)) = unity_cache.get(&key) {
                     availability = Availability::Cached;
                     source_kind = Some("cache".to_string());
                     local_path = Some(p.clone());
-                    relative_path = Some(format!("{bn}/{hlow}/__data"));
+                    relative_path = Some(format!("{logical_name}/{hlow}/__data"));
                     file_size = *sz;
                     mtime_ns = *mt;
                 }

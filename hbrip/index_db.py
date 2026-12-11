@@ -644,8 +644,11 @@ class AssetIndexDB:
                 existing = int(row["value"])
             except (TypeError, ValueError) as exc:
                 raise RuntimeError(f"invalid schema_version in meta: {row['value']!r}") from exc
-            if existing > SCHEMA_VERSION:
-                raise RuntimeError(f"unsupported schema_version {existing} > {SCHEMA_VERSION}")
+            if existing != SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"incompatible schema_version {existing} (expected {SCHEMA_VERSION}; "
+                    "open database read-write to upgrade)"
+                )
 
     def _init_schema(self) -> None:
         # Check existing schema_version and l0_parser_revision BEFORE mutating anything.

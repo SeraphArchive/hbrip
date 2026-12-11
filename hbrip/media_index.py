@@ -188,6 +188,18 @@ def index_sound_directories(
                 if row["magic"] == "AFS2" and row.get("content_md5"):
                     awb_by_md5[row["content_md5"]] = row["abs_path"]
                 elif row["magic"] == "@UTF":
+                    if not row.get("stream_awb_md5"):
+                        # Backfill stream_awb_md5 for legacy v1-migrated unchanged ACB rows
+                        try:
+                            bname, cnames, smd5 = parse_acb_metadata(abs_path.read_bytes())
+                            if smd5:
+                                row["stream_awb_md5"] = smd5
+                            if bname and not row.get("bank_name"):
+                                row["bank_name"] = bname
+                            if cnames and not row.get("cue_names_json"):
+                                row["cue_names_json"] = json.dumps(cnames, ensure_ascii=False)
+                        except OSError:
+                            pass
                     if row.get("stream_awb_md5"):
                         acb_stream_md5[(source_label, rel)] = row["stream_awb_md5"]
                     # Clear stale linked_awb_path if the previously linked AWB vanished

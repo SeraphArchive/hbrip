@@ -2326,7 +2326,7 @@ exit /b 1\r\n",
         );
         fs::write(&vg_cmd, vg_script).unwrap();
 
-        // 1. Paired ACB + AWB: stages both + hcakeys and sanitizes reserved cue name CON.wav -> _CON.wav
+        // 1. Paired ACB + AWB: stages both + hcakeys and decodes named WAV cues
         let acb_path = work.path().join("bank_src.acb");
         let awb_path = work.path().join("bank_src.awb");
         fs::write(&acb_path, b"@UTF_dummy_acb_header_bytes_00000000").unwrap();

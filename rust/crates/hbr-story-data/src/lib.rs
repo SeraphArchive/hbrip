@@ -165,6 +165,34 @@ fn scan_lua_string_literals(lua_text: &str) -> Vec<String> {
 
     while i < n {
         match bytes[i] {
+            b'-' if i + 1 < n && bytes[i + 1] == b'-' => {
+                // Skip Lua comments: block comments `--[[...]]` / `--[=[...]=]` and single-line `--...`
+                i += 2;
+                if i < n && bytes[i] == b'[' {
+                    let mut eq = 0usize;
+                    while i + 1 + eq < n && bytes[i + 1 + eq] == b'=' {
+                        eq += 1;
+                    }
+                    if i + 1 + eq < n && bytes[i + 1 + eq] == b'[' {
+                        let content_start = i + 2 + eq;
+                        let mut closing = String::with_capacity(eq + 2);
+                        closing.push(']');
+                        for _ in 0..eq {
+                            closing.push('=');
+                        }
+                        closing.push(']');
+                        if let Some(rel_end) = lua_text[content_start..].find(&closing) {
+                            i = content_start + rel_end + closing.len();
+                            continue;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                while i < n && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
             b'[' => {
                 // Lua long-bracket string: [[...]], [=[...]=], [==[...]==], ...
                 let mut eq = 0usize;
@@ -522,5 +550,27 @@ Adv.question([[選ぶ？]], [[選択肢A|選択肢B]])
             localization_md5_key("茅森月歌"),
             "F692FDC802ACFA0011FBDCB5742B3CD9"
         );
+    }
+
+    #[test]
+    fn lua_comments_are_ignored_when_scanning_strings() {
+        let script = r#"
+-- PlayBgm("BGM_Commented_SingleLine")
+--[[
+  Adv.voice("VC_Commented_Block")
+  local dead = "Assets/Contents/Bg/CommentedOut.png"
+]]
+--[=[
+  Adv.voice([[VC_Commented_LongBracket]])
+  local also_dead = [[Assets/Contents/Bg/StillCommented.png]]
+]=]
+PlayBgm("BGM_Real_Track")
+"#;
+        let strings = extract_lua_strings(script);
+        assert!(strings.iter().any(|s| s == "BGM_Real_Track"));
+        assert!(!strings.iter().any(|s| s.contains("Commented")));
+        let refs = extract_asset_references(script);
+        assert!(refs.iter().any(|r| r.value == "BGM_Real_Track"));
+        assert!(!refs.iter().any(|r| r.value.contains("Commented")));
     }
 }
