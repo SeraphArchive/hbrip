@@ -157,23 +157,34 @@ struct UtfColumn {
     row_offset: usize,
 }
 
+const UTF_MAX_ROW_COUNT: usize = 1_000_000;
+
 fn be_u16(d: &[u8], off: usize) -> AssetResult<u16> {
+    let end = off
+        .checked_add(2)
+        .ok_or_else(|| AssetError::unsupported("@UTF u16 offset overflow"))?;
     let s = d
-        .get(off..off + 2)
+        .get(off..end)
         .ok_or_else(|| AssetError::unsupported("@UTF unexpected EOF reading u16"))?;
     Ok(u16::from_be_bytes([s[0], s[1]]))
 }
 
 fn be_u32(d: &[u8], off: usize) -> AssetResult<u32> {
+    let end = off
+        .checked_add(4)
+        .ok_or_else(|| AssetError::unsupported("@UTF u32 offset overflow"))?;
     let s = d
-        .get(off..off + 4)
+        .get(off..end)
         .ok_or_else(|| AssetError::unsupported("@UTF unexpected EOF reading u32"))?;
     Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 fn be_u64(d: &[u8], off: usize) -> AssetResult<u64> {
+    let end = off
+        .checked_add(8)
+        .ok_or_else(|| AssetError::unsupported("@UTF u64 offset overflow"))?;
     let s = d
-        .get(off..off + 8)
+        .get(off..end)
         .ok_or_else(|| AssetError::unsupported("@UTF unexpected EOF reading u64"))?;
     Ok(u64::from_be_bytes([
         s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
@@ -209,13 +220,36 @@ impl<'a> UtfTable<'a> {
             return Err(AssetError::unsupported("not a CRIWARE @UTF table"));
         }
         let off = 8usize;
-        let rows_offset = be_u16(data, off + 2)? as usize + off;
-        let string_offset = be_u32(data, off + 4)? as usize + off;
-        let data_offset = be_u32(data, off + 8)? as usize + off;
+        let rows_offset = (be_u16(data, off + 2)? as usize)
+            .checked_add(off)
+            .ok_or_else(|| AssetError::unsupported("@UTF rows_offset overflow"))?;
+        let string_offset = (be_u32(data, off + 4)? as usize)
+            .checked_add(off)
+            .ok_or_else(|| AssetError::unsupported("@UTF string_offset overflow"))?;
+        let data_offset = (be_u32(data, off + 8)? as usize)
+            .checked_add(off)
+            .ok_or_else(|| AssetError::unsupported("@UTF data_offset overflow"))?;
         let name_offset = be_u32(data, off + 12)? as usize;
         let column_count = be_u16(data, off + 16)? as usize;
         let row_width = be_u16(data, off + 18)? as usize;
         let row_count = be_u32(data, off + 20)? as usize;
+        if row_count > UTF_MAX_ROW_COUNT {
+            return Err(AssetError::unsupported(format!(
+                "@UTF row_count {row_count} exceeds safety cap {UTF_MAX_ROW_COUNT}"
+            )));
+        }
+        let rows_bytes = row_count
+            .checked_mul(row_width)
+            .ok_or_else(|| AssetError::unsupported("@UTF rows size overflow"))?;
+        let rows_end = rows_offset
+            .checked_add(rows_bytes)
+            .ok_or_else(|| AssetError::unsupported("@UTF rows end overflow"))?;
+        if rows_end > data.len() {
+            return Err(AssetError::unsupported(format!(
+                "@UTF row data [{rows_offset}..{rows_end}) exceeds buffer len {}",
+                data.len()
+            )));
+        }
         let table_name = read_cstr(data, string_offset.saturating_add(name_offset))?;
 
         let mut p = off + 24;
@@ -346,7 +380,11 @@ impl<'a> UtfTable<'a> {
                 None => Ok(Some(UtfValue::Null)),
             },
             0x50 => {
-                let p = self.rows_offset + row * self.row_width + col.row_offset;
+                let p = row
+                    .checked_mul(self.row_width)
+                    .and_then(|v| self.rows_offset.checked_add(v))
+                    .and_then(|v| v.checked_add(col.row_offset))
+                    .ok_or_else(|| AssetError::unsupported("@UTF cell offset overflow"))?;
                 let (v, _) = Self::read_val(
                     self.data,
                     p,
@@ -457,6 +495,7 @@ pub fn file_md5_hex(path: &Path) -> AssetResult<String> {
 
 struct UsmChunkHeader {
     sig: [u8; 4],
+    chno: u8,
     payload_type: u32,
     payload_offset: u64,
     payload_len: usize,
@@ -481,9 +520,7 @@ fn read_usm_chunk_header<R: Read + Seek>(
     let size = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
     let hsz = hdr[9] as u64;
     let fsz = u16::from_be_bytes([hdr[10], hdr[11]]) as u64;
-    // Byte 12 is channel number (0 for primary streams), byte 15 is chunk data type (0..=3).
-    // Masking with 0xFF matches `struct.unpack_from(">I", data, off + 12)[0]` for channel 0
-    // while also tolerating multi-channel audio chunks.
+    let chno = hdr[12];
     let payload_type = u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) & 0xFF;
 
     let Some(next_offset) = chunk_offset.checked_add(8).and_then(|v| v.checked_add(size)) else {
@@ -499,6 +536,7 @@ fn read_usm_chunk_header<R: Read + Seek>(
     };
     Ok(Some(UsmChunkHeader {
         sig,
+        chno,
         payload_type,
         payload_offset,
         payload_len,
@@ -866,7 +904,7 @@ pub fn demux_usm_to_ivf_and_audio(
             payload_buf.resize(chunk.payload_len, 0);
             reader.read_exact(&mut payload_buf)?;
             state.absorb_header_chunk(&chunk.sig, &payload_buf);
-        } else if chunk.payload_type == 0 && chunk.payload_len > 0 {
+        } else if chunk.payload_type == 0 && chunk.chno == 0 && chunk.payload_len > 0 {
             if &chunk.sig == b"@SFV" {
                 reader.seek(SeekFrom::Start(chunk.payload_offset))?;
                 payload_buf.resize(chunk.payload_len, 0);
@@ -1654,15 +1692,18 @@ pub fn decode_cri_audio_to_wavs(
                 fs::write(work.path().join("bank.awb.hcakey"), key_bytes)?;
 
                 let stage_out = work.path().join("batch_out");
+                // Open bank.awb first with sibling bank.acb so vgmstream reads streaming AWB
+                // subsongs with cue names from bank.acb (matching hbrip/media.py and avoiding
+                // dropping external streaming streams on hybrid memory+stream ACBs).
                 let (wavs, mut last_err) =
-                    try_batch_decode_named(vgmstream, &staged_acb, &stage_out, out_dir)?;
+                    try_batch_decode_named(vgmstream, &staged_awb, &stage_out, out_dir)?;
                 if !wavs.is_empty() {
                     return Ok(wavs);
                 }
 
                 let (wavs, err2) = extract_subsongs_individually(
                     vgmstream,
-                    &staged_acb,
+                    &staged_awb,
                     out_dir,
                     Some(&cue_names),
                 )?;
@@ -1673,9 +1714,9 @@ pub fn decode_cri_audio_to_wavs(
                     last_err = err2;
                 }
 
-                // Fallback: open bank.awb (vgmstream picks up sibling bank.acb for cue names)
+                // Fallback: open bank.acb directly (e.g. if stream AWB is empty/unused)
                 let (wavs, err3) =
-                    try_batch_decode_named(vgmstream, &staged_awb, &stage_out, out_dir)?;
+                    try_batch_decode_named(vgmstream, &staged_acb, &stage_out, out_dir)?;
                 if !wavs.is_empty() {
                     return Ok(wavs);
                 }
@@ -1685,7 +1726,7 @@ pub fn decode_cri_audio_to_wavs(
 
                 let (wavs, err4) = extract_subsongs_individually(
                     vgmstream,
-                    &staged_awb,
+                    &staged_acb,
                     out_dir,
                     Some(&cue_names),
                 )?;
@@ -1703,7 +1744,14 @@ pub fn decode_cri_audio_to_wavs(
                 )))
             } else {
                 // Memory-AWB ACB: stage ONLY bank.acb + bank.acb.hcakey (never bank.awb!)
-                let (wavs, last_err) = extract_subsongs_individually(
+                // Prefer single-invocation `-S 0 -o ?n.wav` so vgmstream resolves exact cue names.
+                let stage_out = work.path().join("batch_out_mem");
+                let (wavs, mut last_err) =
+                    try_batch_decode_named(vgmstream, &staged_acb, &stage_out, out_dir)?;
+                if !wavs.is_empty() {
+                    return Ok(wavs);
+                }
+                let (wavs, err2) = extract_subsongs_individually(
                     vgmstream,
                     &staged_acb,
                     out_dir,
@@ -1711,6 +1759,9 @@ pub fn decode_cri_audio_to_wavs(
                 )?;
                 if !wavs.is_empty() {
                     return Ok(wavs);
+                }
+                if !err2.is_empty() {
+                    last_err = err2;
                 }
                 Err(AssetError::unsupported(format!(
                     "vgmstream-cli produced no WAVs for memory-AWB ACB {}: {last_err}",
@@ -2359,5 +2410,20 @@ exit /b 0\r\n",
         assert!(flog.contains("-c:a flac"));
         assert!(flog.contains("-c:a libmp3lame -q:a 2"));
         assert!(flog.contains("-c:v copy"));
+    }
+
+    #[test]
+    fn utf_table_rejects_huge_row_count_dos() {
+        let mut raw = vec![0u8; 48];
+        raw[0..4].copy_from_slice(b"@UTF");
+        raw[4..8].copy_from_slice(&40u32.to_be_bytes());
+        // off = 8; rows_offset=24, string_offset=32, data_offset=40, name_offset=0, cols=0, row_width=4, row_count=0xFFFF_FFFF
+        raw[10..12].copy_from_slice(&24u16.to_be_bytes());
+        raw[12..16].copy_from_slice(&32u32.to_be_bytes());
+        raw[16..20].copy_from_slice(&40u32.to_be_bytes());
+        raw[26..28].copy_from_slice(&4u16.to_be_bytes());
+        raw[28..32].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        let err = UtfTable::parse(&raw).err().expect("must reject huge row_count");
+        assert!(err.message.contains("row_count"));
     }
 }

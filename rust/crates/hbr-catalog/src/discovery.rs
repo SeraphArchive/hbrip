@@ -15,12 +15,29 @@ const MAX_PARENTS: usize = 5;
 /// Normalize an installation path string identically to Python `index_db.normalize_installation_path`.
 pub fn normalize_installation_path(path: &Path) -> String {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| {
-        let abs = if path.is_absolute() {
-            path.to_path_buf()
+        // Strip Windows verbatim prefix / detect Windows drive letter BEFORE checking
+        // `Path::is_absolute()` so Linux/macOS callers never prepend POSIX `cwd` to verbatim or drive-letter paths.
+        let raw_s = path.to_string_lossy().replace('\\', "/");
+        let low_p = raw_s.to_ascii_lowercase();
+        let stripped = if low_p.starts_with("//?/unc/") {
+            format!("//{}", &raw_s[8..])
+        } else if low_p.starts_with("//?/") || low_p.starts_with("//./") {
+            raw_s[4..].to_string()
+        } else {
+            raw_s
+        };
+        let b = stripped.as_bytes();
+        let looks_win_abs = b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && b[2] == b'/';
+        let looks_abs = stripped.starts_with('/') || looks_win_abs || path.is_absolute();
+        let abs = if looks_abs {
+            PathBuf::from(&stripped)
         } else {
             std::env::current_dir()
-                .map(|cwd| cwd.join(path))
-                .unwrap_or_else(|_| path.to_path_buf())
+                .map(|cwd| cwd.join(&stripped))
+                .unwrap_or_else(|_| PathBuf::from(&stripped))
         };
         lexical_normalize(&abs)
     });
@@ -28,7 +45,7 @@ pub fn normalize_installation_path(path: &Path) -> String {
     let low_prefix = s.to_ascii_lowercase();
     if low_prefix.starts_with("//?/unc/") {
         s = format!("//{}", &s[8..]);
-    } else if low_prefix.starts_with("//?/") {
+    } else if low_prefix.starts_with("//?/") || low_prefix.starts_with("//./") {
         s = s[4..].to_string();
     }
     // Collapse duplicate internal slashes (preserving leading UNC `//`)
@@ -197,7 +214,7 @@ fn extract_vdf_value(text: &str, key: &str) -> Option<String> {
         let Some(k) = parts.next() else { continue };
         let _ = parts.next();
         let Some(v) = parts.next() else { continue };
-        if k.eq_ignore_ascii_case(key) {
+        if k.eq_ignore_ascii_case(key) && !v.is_empty() {
             return Some(v.to_string());
         }
     }

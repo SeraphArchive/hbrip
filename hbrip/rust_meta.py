@@ -200,7 +200,11 @@ class _RustWorker:
 
     def _scan_once_locked(self, path: str) -> tuple[RustScanResult, bool]:
         """Run one scan request. Returns ``(result, should_retry)``."""
-        was_reused = self._proc is not None and self._requests_served > 0
+        was_reused = (
+            self._proc is not None
+            and self._proc.poll() is None
+            and self._requests_served > 0
+        )
         try:
             proc = self._ensure_started()
             assert proc.stdin is not None and proc.stdout is not None
@@ -340,10 +344,11 @@ def scan_bundle_rust(
         capture_output=True,
         text=True,
         encoding="utf-8",
+        errors="replace",
     )
     if proc.returncode != 0 or not proc.stdout.strip():
         return RustScanResult(
-            status="error",
+            status="unsupported",
             path=str(path),
             error_code="process_failed",
             message=(proc.stderr or "").strip() or f"exit code {proc.returncode}",

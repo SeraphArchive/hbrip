@@ -55,11 +55,18 @@ pub fn looks_like_text(bytes: &[u8]) -> bool {
 }
 
 pub fn decrypt_lua(raw: &[u8]) -> AssetResult<Vec<u8>> {
-    let trimmed = std::str::from_utf8(raw)
-        .map_err(|_| AssetError::unsupported("lua payload is not valid UTF-8 base64"))?
-        .trim();
+    let raw_no_bom = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+    let text = std::str::from_utf8(raw_no_bom)
+        .map_err(|_| AssetError::unsupported("lua payload is not valid UTF-8 base64"))?;
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return Err(AssetError::unsupported("empty lua base64 payload"));
+    }
     let mut ct = base64::engine::general_purpose::STANDARD
-        .decode(trimmed)
+        .decode(cleaned.as_bytes())
         .map_err(|e| AssetError::unsupported(format!("lua base64 decode failed: {e}")))?;
     if ct.is_empty() || ct.len() % 16 != 0 {
         return Err(AssetError::unsupported(

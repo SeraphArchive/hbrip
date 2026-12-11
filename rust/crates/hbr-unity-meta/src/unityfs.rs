@@ -366,12 +366,6 @@ fn decompress_block(
     flags: u32,
     max_uncompressed: usize,
 ) -> Result<Vec<u8>> {
-    if uncompressed_size > max_uncompressed {
-        return Err(MetaError::corrupt(
-            "block_too_large",
-            format!("uncompressed block size {uncompressed_size} exceeds limit {max_uncompressed}"),
-        ));
-    }
     if compressed.is_empty() && uncompressed_size > 0 {
         return Err(MetaError::corrupt(
             "empty_compressed_block",
@@ -379,34 +373,59 @@ fn decompress_block(
         ));
     }
     let comp = flags & COMPRESSION_MASK;
-    if comp != COMP_NONE && !compressed.is_empty() {
-        let max_allowed = compressed.len().saturating_mul(MAX_COMPRESSION_RATIO).max(256 * 1024);
-        if uncompressed_size > max_allowed {
-            return Err(MetaError::corrupt(
-                "compression_ratio_exceeded",
-                format!(
-                    "suspicious compression ratio: compressed={} uncompressed={}",
-                    compressed.len(),
-                    uncompressed_size
-                ),
-            ));
-        }
-    }
     match comp {
-        COMP_NONE => {
-            if compressed.len() != uncompressed_size {
-                return Err(MetaError::corrupt(
-                    "uncompressed_size_mismatch",
-                    format!("raw block len {} != expected {}", compressed.len(), uncompressed_size),
-                ));
-            }
-            Ok(compressed.to_vec())
-        }
-        COMP_LZ4 | COMP_LZ4HC => decompress_lz4_block(compressed, uncompressed_size),
         COMP_LZMA => Err(MetaError::unsupported(
             "lzma_fallback",
             "LZMA UnityFS block delegated to UnityPy fallback",
         )),
+        COMP_NONE => {
+            if compressed.len() != uncompressed_size {
+                return Err(MetaError::corrupt(
+                    "uncompressed_size_mismatch",
+                    format!(
+                        "raw block len {} != expected {}",
+                        compressed.len(),
+                        uncompressed_size
+                    ),
+                ));
+            }
+            if uncompressed_size > max_uncompressed {
+                return Err(MetaError::unsupported(
+                    "uncompressed_block_too_large_for_meta",
+                    format!(
+                        "uncompressed block size {uncompressed_size} exceeds pure-Rust cap {max_uncompressed}; delegating to UnityPy"
+                    ),
+                ));
+            }
+            Ok(compressed.to_vec())
+        }
+        COMP_LZ4 | COMP_LZ4HC => {
+            if uncompressed_size > max_uncompressed {
+                return Err(MetaError::corrupt(
+                    "block_too_large",
+                    format!(
+                        "uncompressed block size {uncompressed_size} exceeds limit {max_uncompressed}"
+                    ),
+                ));
+            }
+            if !compressed.is_empty() {
+                let max_allowed = compressed
+                    .len()
+                    .saturating_mul(MAX_COMPRESSION_RATIO)
+                    .max(256 * 1024);
+                if uncompressed_size > max_allowed {
+                    return Err(MetaError::corrupt(
+                        "compression_ratio_exceeded",
+                        format!(
+                            "suspicious compression ratio: compressed={} uncompressed={}",
+                            compressed.len(),
+                            uncompressed_size
+                        ),
+                    ));
+                }
+            }
+            decompress_lz4_block(compressed, uncompressed_size)
+        }
         other => Err(MetaError::unsupported(
             "unsupported_compression",
             format!("unsupported UnityFS compression type {other}"),
@@ -568,6 +587,38 @@ impl UnityFsArchive {
             let uncomp_sz = read_be_u32(&blocks_info, &mut bpos)?;
             let comp_sz = read_be_u32(&blocks_info, &mut bpos)?;
             let bflags = read_be_u16(&blocks_info, &mut bpos)?;
+            let bcomp = (bflags as u32) & COMPRESSION_MASK;
+            let next_data_off = data_offset
+                .checked_add(comp_sz as u64)
+                .ok_or_else(|| MetaError::corrupt("block_offset_overflow", "compressed block offset overflow"))?;
+            let in_file_bounds = next_data_off <= actual_len;
+
+            // Delegate valid LZMA / unsupported-compression / >32 MiB single-block uncompressed
+            // UnityFS archives to UnityPy rather than falsely flagging them Corrupt / load_failed.
+            if in_file_bounds && bcomp == COMP_LZMA {
+                return Err(MetaError::unsupported(
+                    "lzma_fallback",
+                    "LZMA UnityFS archive delegated to UnityPy fallback",
+                ));
+            }
+            if in_file_bounds && !matches!(bcomp, COMP_NONE | COMP_LZ4 | COMP_LZ4HC) {
+                return Err(MetaError::unsupported(
+                    "unsupported_compression",
+                    format!("unsupported UnityFS block compression {bcomp}"),
+                ));
+            }
+            if in_file_bounds
+                && bcomp == COMP_NONE
+                && comp_sz == uncomp_sz
+                && (uncomp_sz as usize) > MAX_SINGLE_BLOCK_UNCOMPRESSED
+            {
+                return Err(MetaError::unsupported(
+                    "uncompressed_block_too_large_for_meta",
+                    format!(
+                        "uncompressed UnityFS block ({uncomp_sz} bytes) exceeds pure-Rust cap {MAX_SINGLE_BLOCK_UNCOMPRESSED}; delegating to UnityPy"
+                    ),
+                ));
+            }
             if (uncomp_sz as usize) > MAX_SINGLE_BLOCK_UNCOMPRESSED {
                 return Err(MetaError::corrupt(
                     "block_size_limit",
@@ -580,10 +631,7 @@ impl UnityFsArchive {
                     format!("block compressed size {comp_sz} exceeds cap {MAX_SINGLE_BLOCK_UNCOMPRESSED}"),
                 ));
             }
-            let next_data_off = data_offset
-                .checked_add(comp_sz as u64)
-                .ok_or_else(|| MetaError::corrupt("block_offset_overflow", "compressed block offset overflow"))?;
-            if next_data_off > actual_len {
+            if !in_file_bounds {
                 return Err(MetaError::corrupt(
                     "block_past_eof",
                     format!("block compressed range [{data_offset}..{next_data_off}) exceeds file len {actual_len}"),
