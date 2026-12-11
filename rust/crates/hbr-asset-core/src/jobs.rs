@@ -1,24 +1,30 @@
 //! Asynchronous job registry, progress reporting, cancellation tokens, and
-//! event hooks for CLI and JSON-RPC `asset-server`.
+//! multi-subscriber event hooks for CLI and JSON-RPC `asset-server`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use hbr_asset_types::{utc_now_iso, AssetError, AssetResult, JobId, JobProgress, JobRecord, JobStatus};
+use hbr_asset_types::{
+    utc_now_iso, AssetError, AssetResult, JobId, JobProgress, JobRecord, JobStatus,
+};
 use serde_json::Value;
 
 pub type JobEventSink = Arc<dyn Fn(&JobRecord) + Send + Sync>;
 
+const MAX_RETAINED_TERMINAL_JOBS: usize = 1000;
+
 struct JobSlot {
+    seq: u64,
     record: JobRecord,
     cancel: Arc<AtomicBool>,
 }
 
 pub struct JobManager {
     next_id: AtomicU64,
+    next_sub_id: AtomicU64,
     jobs: Mutex<HashMap<String, JobSlot>>,
-    event_sink: Mutex<Option<JobEventSink>>,
+    subscribers: Mutex<BTreeMap<u64, JobEventSink>>,
 }
 
 impl Default for JobManager {
@@ -31,22 +37,59 @@ impl JobManager {
     pub fn new() -> Self {
         Self {
             next_id: AtomicU64::new(1),
+            next_sub_id: AtomicU64::new(1),
             jobs: Mutex::new(HashMap::new()),
-            event_sink: Mutex::new(None),
+            subscribers: Mutex::new(BTreeMap::new()),
         }
     }
 
+    /// Backwards-compatible single sink registration (replaces subscriber slot 0).
     pub fn set_event_sink(&self, sink: JobEventSink) {
-        if let Ok(mut g) = self.event_sink.lock() {
-            *g = Some(sink);
+        if let Ok(mut g) = self.subscribers.lock() {
+            g.insert(0, sink);
+        }
+    }
+
+    /// Register a new job event subscriber and return its subscription handle ID.
+    pub fn subscribe(&self, sink: JobEventSink) -> u64 {
+        let sid = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut g) = self.subscribers.lock() {
+            g.insert(sid, sink);
+        }
+        sid
+    }
+
+    /// Remove a previously registered job event subscriber.
+    pub fn unsubscribe(&self, subscription_id: u64) {
+        if let Ok(mut g) = self.subscribers.lock() {
+            g.remove(&subscription_id);
         }
     }
 
     fn emit(&self, rec: &JobRecord) {
-        if let Ok(g) = self.event_sink.lock() {
-            if let Some(sink) = g.as_ref() {
-                sink(rec);
-            }
+        let sinks: Vec<JobEventSink> = self
+            .subscribers
+            .lock()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+        for sink in sinks {
+            sink(rec);
+        }
+    }
+
+    fn prune_terminal_locked(map: &mut HashMap<String, JobSlot>) {
+        let mut terminal: Vec<(u64, String)> = map
+            .iter()
+            .filter(|(_, s)| s.record.status.is_terminal())
+            .map(|(k, s)| (s.seq, k.clone()))
+            .collect();
+        if terminal.len() <= MAX_RETAINED_TERMINAL_JOBS {
+            return;
+        }
+        terminal.sort_by_key(|(seq, _)| *seq);
+        let to_remove = terminal.len() - MAX_RETAINED_TERMINAL_JOBS;
+        for (_, key) in terminal.into_iter().take(to_remove) {
+            map.remove(&key);
         }
     }
 
@@ -75,10 +118,12 @@ impl JobManager {
             map.insert(
                 id.0.clone(),
                 JobSlot {
+                    seq: num,
                     record: rec.clone(),
                     cancel: Arc::clone(&cancel),
                 },
             );
+            Self::prune_terminal_locked(&mut map);
         }
         self.emit(&rec);
         (id, cancel)
@@ -126,7 +171,9 @@ impl JobManager {
                     slot.record.error = Some(err);
                 }
             }
-            slot.record.clone()
+            let cloned = slot.record.clone();
+            Self::prune_terminal_locked(&mut map);
+            cloned
         };
         self.emit(&updated);
     }
@@ -165,7 +212,12 @@ impl JobManager {
     pub fn list(&self) -> Vec<JobRecord> {
         self.jobs
             .lock()
-            .map(|m| m.values().map(|s| s.record.clone()).collect())
+            .map(|m| {
+                let mut rows: Vec<(u64, JobRecord)> =
+                    m.values().map(|s| (s.seq, s.record.clone())).collect();
+                rows.sort_by_key(|(seq, _)| *seq);
+                rows.into_iter().map(|(_, r)| r).collect()
+            })
             .unwrap_or_default()
     }
 }

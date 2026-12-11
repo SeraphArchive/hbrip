@@ -1,24 +1,28 @@
 //! Opt-in HTTPS CDN fetcher per 03 §4.1.
 //!
-//! Safety guarantees:
-//! * Disabled by default (`CdnConfig::enabled == false`).
-//! * Sends plain HTTPS GET requests with no Steam credentials, game account, or
-//!   session data.
-//! * Writes ONLY to hbrip's own `fetched_cache_dir`, never to the Steam install
-//!   directory or Unity's `LocalLow\Unity\wfs_HeavenBurnsRed`.
-//! * Verifies exact `BundleSize` and streaming UnityFS decompressed CRC32
-//!   before committing; discards corrupted downloads immediately.
+//! Guarantees:
+//! * Disabled by default (`CdnConfig::enabled == false`); never auto-triggered.
+//! * Plain HTTPS GET with no Steam/game credentials or session headers.
+//! * Writes strictly to hbrip's own `fetched/` cache keyed by `<hash>.bundle`;
+//!   never writes to Steam install or Unity `LocalLow` cache directories.
+//! * Verifies Catalog `BundleSize` and streaming UnityFS uncompressed block CRC32
+//!   before committing atomically; discards any mismatched download.
+//! * Enforces bounded concurrency (`max_concurrency`), bandwidth throttling,
+//!   cumulative byte limits, batch confirmation, and cancellation.
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use hbr_asset_types::{AssetError, AssetResult, CdnConfig, MissingDependency};
-use hbr_unity_meta::compute_bundle_crc32;
+use hbr_unity_meta::{compute_bundle_crc32, error::MetaError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+static PART_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CdnFetchTarget {
@@ -44,14 +48,15 @@ pub struct CdnFetchRequest {
     pub channel: String,
     pub asset_version: String,
     pub targets: Vec<CdnFetchTarget>,
-    /// Explicit confirmation required for multi-bundle batch fetches.
+    /// Required when fetching more than one bundle interactively.
+    #[serde(default)]
     pub confirm_batch: bool,
-    /// When false, bypasses UnityFS CRC verification ONLY for non-UnityFS raw files.
-    #[serde(default = "default_verify_unity_crc")]
+    /// When true (default), verify UnityFS uncompressed block CRC32 if `target.crc != 0`.
+    #[serde(default = "default_true")]
     pub verify_unity_crc: bool,
 }
 
-fn default_verify_unity_crc() -> bool {
+fn default_true() -> bool {
     true
 }
 
@@ -74,6 +79,9 @@ pub struct CdnFetchSummary {
     pub total_bytes: u64,
 }
 
+/// Build bundle CDN URL: `<base>/<asset_version>/StandaloneWindows64/<file>`.
+/// Per 03 §4.1, `DEFAULT_GLOBAL_CDN_BASE` already includes `/prod/assets`, so
+/// overriding `--base-url` works cleanly for both global and non-global channels.
 pub fn bundle_cdn_url(base_url: &str, asset_version: &str, bundle_file: &str) -> String {
     let base = base_url.trim_end_matches('/');
     let ver = asset_version.trim_matches('/');
@@ -82,14 +90,15 @@ pub fn bundle_cdn_url(base_url: &str, asset_version: &str, bundle_file: &str) ->
     } else {
         format!("{bundle_file}.bundle")
     };
-    format!("{base}/prod/assets/{ver}/StandaloneWindows64/{file}")
+    format!("{base}/{ver}/StandaloneWindows64/{file}")
 }
 
+/// Build historical catalog CDN URL: `<base>/<asset_version>/StandaloneWindows64/catalog_<hash>.<ext>`.
 pub fn catalog_cdn_url(base_url: &str, asset_version: &str, asset_hash: &str, ext: &str) -> String {
     let base = base_url.trim_end_matches('/');
     let ver = asset_version.trim_matches('/');
     let h = asset_hash.trim().to_ascii_lowercase();
-    format!("{base}/prod/assets/{ver}/StandaloneWindows64/catalog_{h}.{ext}")
+    format!("{base}/{ver}/StandaloneWindows64/catalog_{h}.{ext}")
 }
 
 fn build_agent(cfg: &CdnConfig) -> ureq::Agent {
@@ -97,6 +106,15 @@ fn build_agent(cfg: &CdnConfig) -> ureq::Agent {
         .timeout(Duration::from_secs(cfg.timeout_secs.max(5)))
         .user_agent("hbrip/0.1")
         .build()
+}
+
+/// Safely replace `dst` with `tmp` on both Windows (where `rename` fails if `dst` exists) and POSIX.
+fn replace_file_safely(tmp: &Path, dst: &Path) -> AssetResult<()> {
+    #[cfg(windows)]
+    if dst.exists() {
+        let _ = fs::remove_file(dst);
+    }
+    fs::rename(tmp, dst).map_err(|e| AssetError::io(format!("failed to commit {}: {e}", dst.display())))
 }
 
 /// Download a single verified bundle from CDN into `fetched_cache_dir`.
@@ -109,42 +127,74 @@ pub fn fetch_single_bundle(
     verify_unity_crc: bool,
     cancel: Option<&AtomicBool>,
 ) -> AssetResult<CdnFetchedItem> {
+    fetch_single_bundle_with_budget(
+        cfg,
+        fetched_cache_dir,
+        channel,
+        asset_version,
+        target,
+        verify_unity_crc,
+        cancel,
+        None,
+        None,
+    )
+}
+
+pub type CrcFallbackFn<'a> = &'a (dyn Fn(&Path) -> AssetResult<u32> + Sync);
+
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_single_bundle_with_budget(
+    cfg: &CdnConfig,
+    fetched_cache_dir: &Path,
+    channel: &str,
+    asset_version: &str,
+    target: &CdnFetchTarget,
+    verify_unity_crc: bool,
+    cancel: Option<&AtomicBool>,
+    cumulative_bytes: Option<&AtomicU64>,
+    crc_fallback: Option<CrcFallbackFn<'_>>,
+) -> AssetResult<CdnFetchedItem> {
     if !cfg.enabled {
         return Err(AssetError::invalid_argument(
-            "CDN fetch is disabled by default (03 §4.1); pass explicit opt-in to enable",
+            "CDN fetch is disabled by default (03 §4.1); explicitly enable CDN access first",
         ));
     }
-    if let Some(c) = cancel {
-        if c.load(Ordering::Relaxed) {
-            return Err(AssetError::cancelled("CDN fetch cancelled"));
-        }
+    if asset_version.trim().is_empty() {
+        return Err(AssetError::invalid_argument(
+            "asset_version is required for CDN fetch (e.g. '6.13.5' or '6.13.10')",
+        ));
     }
-    fs::create_dir_all(fetched_cache_dir)?;
 
-    let file_name = if let Some(h) = &target.content_hash {
-        let hl = h.trim().to_ascii_lowercase();
-        if !hl.is_empty() && hl.chars().all(|c| c.is_ascii_hexdigit()) {
-            format!("{hl}.bundle")
-        } else {
-            sanitize_filename(&target.bundle_file)?
-        }
+    let base_url = cfg.resolve_base_url(channel)?;
+    let file_name = if let Some(h) = target
+        .content_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().all(|c| c == '0'))
+    {
+        format!("{}.bundle", h.to_ascii_lowercase())
     } else {
         sanitize_filename(&target.bundle_file)?
     };
-
-    let base_url = cfg.resolve_base_url(channel)?;
     let url = bundle_cdn_url(&base_url, asset_version, &file_name);
+
+    fs::create_dir_all(fetched_cache_dir)?;
     let final_path = fetched_cache_dir.join(&file_name);
 
-    // Reuse existing verified file in hbrip's fetched cache if it already matches size & CRC.
+    // If already present in hbrip fetched cache and matches expected size/CRC, reuse it.
     if final_path.is_file() {
         if let Ok(meta) = fs::metadata(&final_path) {
             let size_ok = target.bundle_size == 0 || meta.len() == target.bundle_size;
             if size_ok {
                 let crc_ok = if verify_unity_crc && target.crc != 0 {
-                    compute_bundle_crc32(&final_path)
-                        .map(|c| c == target.crc)
-                        .unwrap_or(false)
+                    match compute_bundle_crc32(&final_path) {
+                        Ok(c) => c == target.crc,
+                        Err(MetaError::Unsupported { .. }) => crc_fallback
+                            .and_then(|fb| fb(&final_path).ok())
+                            .map(|c| c == target.crc)
+                            .unwrap_or(false),
+                        Err(_) => false,
+                    }
                 } else {
                     true
                 };
@@ -155,7 +205,11 @@ pub fn fetch_single_bundle(
                         url,
                         saved_path: final_path.to_string_lossy().into_owned(),
                         bytes: meta.len(),
-                        verified_crc: if target.crc != 0 { Some(target.crc) } else { None },
+                        verified_crc: if target.crc != 0 {
+                            Some(target.crc)
+                        } else {
+                            None
+                        },
                         sha256: sha,
                         already_cached: true,
                     });
@@ -164,7 +218,8 @@ pub fn fetch_single_bundle(
         }
     }
 
-    let tmp_path = fetched_cache_dir.join(format!("{file_name}.part.{}", std::process::id()));
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = fetched_cache_dir.join(format!("{file_name}.part.{}.{seq}", std::process::id()));
     let agent = build_agent(cfg);
     let resp = agent.get(&url).call().map_err(|e| match e {
         ureq::Error::Status(404, _) => AssetError::not_found(format!(
@@ -197,14 +252,20 @@ pub fn fetch_single_bundle(
             out.write_all(&buf[..n])?;
             sha.update(&buf[..n]);
             total += n as u64;
-            if cfg.max_total_bytes > 0 && total > cfg.max_total_bytes {
+            let global_total = if let Some(cum) = cumulative_bytes {
+                cum.fetch_add(n as u64, Ordering::Relaxed) + (n as u64)
+            } else {
+                total
+            };
+            if cfg.max_total_bytes > 0 && global_total > cfg.max_total_bytes {
                 return Err(AssetError::integrity(format!(
                     "download exceeded max_total_bytes ({})",
                     cfg.max_total_bytes
                 )));
             }
             if cfg.max_bytes_per_sec > 0 {
-                let expected = Duration::from_secs_f64(total as f64 / cfg.max_bytes_per_sec as f64);
+                let expected =
+                    Duration::from_secs_f64(total as f64 / cfg.max_bytes_per_sec as f64);
                 let elapsed = started.elapsed();
                 if expected > elapsed {
                     std::thread::sleep(expected - elapsed);
@@ -233,7 +294,23 @@ pub fn fetch_single_bundle(
     // 2. Verify UnityFS uncompressed block CRC32
     let mut verified_crc = None;
     if verify_unity_crc && target.crc != 0 {
-        match compute_bundle_crc32(&tmp_path) {
+        let crc_res = match compute_bundle_crc32(&tmp_path) {
+            Ok(c) => Ok(c),
+            Err(MetaError::Unsupported { code, message }) => {
+                if let Some(fb) = crc_fallback {
+                    fb(&tmp_path)
+                } else {
+                    Err(AssetError::unsupported(format!(
+                        "cannot verify UnityFS CRC32 natively ({code}: {message}); enable UnityPy worker or disable CRC check"
+                    )))
+                }
+            }
+            Err(e) => Err(AssetError::integrity(format!(
+                "UnityFS integrity verification failed for {}: {e} (discarded)",
+                target.bundle_file
+            ))),
+        };
+        match crc_res {
             Ok(actual_crc) => {
                 if actual_crc != target.crc {
                     let _ = fs::remove_file(&tmp_path);
@@ -246,15 +323,12 @@ pub fn fetch_single_bundle(
             }
             Err(e) => {
                 let _ = fs::remove_file(&tmp_path);
-                return Err(AssetError::integrity(format!(
-                    "UnityFS integrity verification failed for {}: {e} (discarded)",
-                    target.bundle_file
-                )));
+                return Err(e);
             }
         }
     }
 
-    fs::rename(&tmp_path, &final_path)?;
+    replace_file_safely(&tmp_path, &final_path)?;
     let digest = format!("{:x}", sha.finalize());
 
     Ok(CdnFetchedItem {
@@ -268,7 +342,8 @@ pub fn fetch_single_bundle(
     })
 }
 
-/// Fetch one or more bundles with batch size confirmation & safety cap.
+/// Fetch one or more bundles with bounded concurrency (`cfg.max_concurrency`),
+/// batch size confirmation, cumulative byte cap, and cancellation.
 pub fn fetch_bundles(
     cfg: &CdnConfig,
     fetched_cache_dir: &Path,
@@ -304,18 +379,88 @@ pub fn fetch_bundles(
         )));
     }
 
+    let concurrency = cfg.max_concurrency.clamp(1, 16).min(req.targets.len());
+    let cumulative = AtomicU64::new(0);
+
+    if concurrency <= 1 {
+        let mut fetched = Vec::with_capacity(req.targets.len());
+        let mut total_bytes = 0u64;
+        for target in &req.targets {
+            let item = fetch_single_bundle_with_budget(
+                cfg,
+                fetched_cache_dir,
+                &req.channel,
+                &req.asset_version,
+                target,
+                req.verify_unity_crc,
+                cancel,
+                Some(&cumulative),
+                None,
+            )?;
+            total_bytes += item.bytes;
+            fetched.push(item);
+        }
+        return Ok(CdnFetchSummary {
+            asset_version: req.asset_version.clone(),
+            channel: req.channel.clone(),
+            fetched,
+            total_bytes,
+        });
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let results: Vec<Mutex<Option<AssetResult<CdnFetchedItem>>>> =
+        (0..req.targets.len()).map(|_| Mutex::new(None)).collect();
+
+    std::thread::scope(|s| {
+        for _ in 0..concurrency {
+            let next_ref = &next_idx;
+            let stop_ref = &stop;
+            let cum_ref = &cumulative;
+            let res_ref = &results;
+            s.spawn(move || loop {
+                if stop_ref.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some(c) = cancel {
+                    if c.load(Ordering::Relaxed) {
+                        stop_ref.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                if idx >= req.targets.len() {
+                    break;
+                }
+                let r = fetch_single_bundle_with_budget(
+                    cfg,
+                    fetched_cache_dir,
+                    &req.channel,
+                    &req.asset_version,
+                    &req.targets[idx],
+                    req.verify_unity_crc,
+                    cancel,
+                    Some(cum_ref),
+                    None,
+                );
+                if r.is_err() {
+                    stop_ref.store(true, Ordering::Relaxed);
+                }
+                if let Ok(mut slot) = res_ref[idx].lock() {
+                    *slot = Some(r);
+                }
+            });
+        }
+    });
+
     let mut fetched = Vec::with_capacity(req.targets.len());
     let mut total_bytes = 0u64;
-    for target in &req.targets {
-        let item = fetch_single_bundle(
-            cfg,
-            fetched_cache_dir,
-            &req.channel,
-            &req.asset_version,
-            target,
-            req.verify_unity_crc,
-            cancel,
-        )?;
+    for slot in results {
+        let Some(res) = slot.into_inner().ok().flatten() else {
+            return Err(AssetError::cancelled("CDN batch fetch stopped early"));
+        };
+        let item = res?;
         total_bytes += item.bytes;
         fetched.push(item);
     }
@@ -336,13 +481,33 @@ pub fn fetch_historical_catalog(
     asset_version: &str,
     asset_hash: &str,
 ) -> AssetResult<PathBuf> {
+    fetch_historical_catalog_cancellable(
+        cfg,
+        fetched_cache_dir,
+        channel,
+        asset_version,
+        asset_hash,
+        None,
+    )
+}
+
+pub fn fetch_historical_catalog_cancellable(
+    cfg: &CdnConfig,
+    fetched_cache_dir: &Path,
+    channel: &str,
+    asset_version: &str,
+    asset_hash: &str,
+    cancel: Option<&AtomicBool>,
+) -> AssetResult<PathBuf> {
     if !cfg.enabled {
         return Err(AssetError::invalid_argument(
             "CDN fetch is disabled by default (03 §4.1); explicitly enable CDN access first",
         ));
     }
     let clean_hash = asset_hash.trim().to_ascii_lowercase();
-    if clean_hash.is_empty() || !clean_hash.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !(16..=64).contains(&clean_hash.len())
+        || !clean_hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return Err(AssetError::invalid_argument("invalid historical asset_hash"));
     }
     let base_url = cfg.resolve_base_url(channel)?;
@@ -353,7 +518,11 @@ pub fn fetch_historical_catalog(
     if dst.is_file() {
         return Ok(dst);
     }
-    let tmp = cat_dir.join(format!("catalog_{clean_hash}.bin.part.{}", std::process::id()));
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = cat_dir.join(format!(
+        "catalog_{clean_hash}.bin.part.{}.{seq}",
+        std::process::id()
+    ));
     let agent = build_agent(cfg);
     let resp = agent.get(&url).call().map_err(|e| match e {
         ureq::Error::Status(404, _) => AssetError::unavailable(
@@ -362,11 +531,48 @@ pub fn fetch_historical_catalog(
         ),
         other => AssetError::io(format!("CDN catalog fetch failed for {url}: {other}")),
     })?;
+
     let mut reader = resp.into_reader();
     let mut out = File::create(&tmp)?;
-    std::io::copy(&mut reader, &mut out)?;
-    out.flush()?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    let started = Instant::now();
+    let copy_res: AssetResult<()> = (|| {
+        loop {
+            if let Some(c) = cancel {
+                if c.load(Ordering::Relaxed) {
+                    return Err(AssetError::cancelled("historical catalog fetch cancelled"));
+                }
+            }
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            total += n as u64;
+            if cfg.max_total_bytes > 0 && total > cfg.max_total_bytes {
+                return Err(AssetError::integrity(format!(
+                    "historical catalog exceeded max_total_bytes ({})",
+                    cfg.max_total_bytes
+                )));
+            }
+            if cfg.max_bytes_per_sec > 0 {
+                let expected =
+                    Duration::from_secs_f64(total as f64 / cfg.max_bytes_per_sec as f64);
+                let elapsed = started.elapsed();
+                if expected > elapsed {
+                    std::thread::sleep(expected - elapsed);
+                }
+            }
+        }
+        out.flush()?;
+        Ok(())
+    })();
     drop(out);
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
 
     // Validate binary catalog header before committing
     let bytes = fs::read(&tmp)?;
@@ -377,7 +583,7 @@ pub fn fetch_historical_catalog(
             e.message
         )));
     }
-    fs::rename(&tmp, &dst)?;
+    replace_file_safely(&tmp, &dst)?;
     Ok(dst)
 }
 
@@ -406,4 +612,22 @@ fn sha256_file(path: &Path) -> AssetResult<String> {
         hasher.update(&buf[..n]);
     }
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hbr_asset_types::DEFAULT_GLOBAL_CDN_BASE;
+
+    #[test]
+    fn cdn_urls_match_design_03_format_without_double_prefix() {
+        assert_eq!(
+            bundle_cdn_url(DEFAULT_GLOBAL_CDN_BASE, "6.13.5", "abcd1234.bundle"),
+            "https://heaven-burns-red-assets-ap.akamaized.net/prod/assets/6.13.5/StandaloneWindows64/abcd1234.bundle"
+        );
+        assert_eq!(
+            catalog_cdn_url(DEFAULT_GLOBAL_CDN_BASE, "6.13.5", "086142bc", "bin"),
+            "https://heaven-burns-red-assets-ap.akamaized.net/prod/assets/6.13.5/StandaloneWindows64/catalog_086142bc.bin"
+        );
+    }
 }
