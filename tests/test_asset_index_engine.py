@@ -1,5 +1,5 @@
 """Tests for the normalized SQLite index DB, incremental L1 engine, scheduler modes,
-L2 derived cache, Sound media indexer, version snapshots/diff, and Rust reader bridge."""
+Sound media indexer, version snapshots/diff, and Rust reader bridge."""
 from __future__ import annotations
 
 import json
@@ -10,7 +10,6 @@ import threading
 import pytest
 
 from hbrip.catalog import Catalog
-from hbrip.derived_cache import DerivedCacheStore, compute_dep_fingerprint, make_cache_key
 from hbrip.index_db import (
     AssetIndexDB,
     BUNDLE_STATUS_FAILED,
@@ -267,32 +266,6 @@ def test_scheduler_modes_and_priority_pause():
     )
     assert ran == 2
     assert order == ["user", "explicit"]
-
-
-def test_derived_cache_dependency_invalidation_and_lru(tmp_path):
-    db_path = tmp_path / "l2.sqlite"
-    blobs = tmp_path / "blobs"
-    with AssetIndexDB(db_path) as db:
-        store = DerivedCacheStore(db, blob_root=blobs)
-        fp1 = compute_dep_fingerprint([b"depA", b"depB"])
-        fp2 = compute_dep_fingerprint([b"depA", b"depC"])
-        assert fp1 != fp2
-
-        k1 = make_cache_key(kind="thumbnail", content_identity="b1:1", dep_fingerprint=fp1)
-        k2 = make_cache_key(kind="thumbnail", content_identity="b1:1", dep_fingerprint=fp2)
-        assert k1 != k2
-
-        store.put(cache_key=k1, kind="thumbnail", dep_fingerprint=fp1, payload_bytes=b"1234567890", metadata={"w": 64})
-        store.put(cache_key=k2, kind="thumbnail", dep_fingerprint=fp2, payload_bytes=b"abcdefghij", metadata={"w": 128})
-        assert store.read_blob(k1) == b"1234567890"
-
-        # Prune down to 10 bytes evicts oldest entry
-        ev = store.prune_lru(10, kind="thumbnail")
-        assert ev["evicted_count"] == 1 and ev["remaining_bytes"] == 10
-
-        # Invalidate by dependency removes remaining fp2 entry
-        removed = store.invalidate_by_dependency(fp2)
-        assert removed <= 1
 
 
 def test_media_indexer_scans_magics_and_reuses(tmp_path):

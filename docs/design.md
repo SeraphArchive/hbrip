@@ -51,8 +51,8 @@ bundle availability resolution:
 - Bundles are classified into `installed`, `cached`, `fetched`, `remote_only`,
   `load_failed`, or `missing`.
 
-`index_db.py`, `index_engine.py`, `rust_meta.py`, `media_index.py`,
-`derived_cache.py`, and `version_diff.py` provide the normalized layered index
+`index_db.py`, `index_engine.py`, `rust_meta.py`, `media_index.py`, and
+`version_diff.py` provide the normalized layered index
 (`.hbrip/asset_index.sqlite`):
 - L0 stores `version`, `bundle` (keyed by 32-byte content identity BLOB),
   `version_bundle`, `local_file`, `asset_address`, `dependency`, and compressed
@@ -62,8 +62,9 @@ bundle availability resolution:
   `container_mapping`, and `index_error` rows. Scanning prefers the bounded
   block-level Rust reader (`rust/crates/hbr-unity-meta`) and falls back to
   UnityPy on explicit `unsupported` format responses.
-- L2 (`derived_cache`) keys derived artifacts on content identity, dependency
-  fingerprint, decoder configuration, and parser revision with LRU pruning.
+- L2 (`derived_cache`, managed in Rust `hbr-asset-index`) keys derived artifacts
+  on content identity, dependency fingerprint, decoder configuration, and parser
+  revision with LRU pruning.
 - `media_file` incrementally indexes `Sound/` CRIWARE files (`@UTF`, `AFS2`,
   `CRID`), pairs ACB/AWB banks by `StreamAwbHash`, and cross-references catalog
   addresses.
@@ -73,7 +74,7 @@ bundle availability resolution:
 `catalog.py` parses the Addressables v2 binary catalog and derives address/label
 maps and dependency edges. An asset's first dependency is its owning bundle;
 additional dependencies are loaded through the dependency graph rather than
-treated as duplicate owners. `catalog_write.py` produces human-readable manifests.
+treated as duplicate owners.
 `catalog_locations.py` writes an opt-in, versioned key-to-location projection
 (`hbrip catalog --resource-locations`) that keeps every competing location and
 each location's own provider, recorded type and nullable owner bundle. It is
