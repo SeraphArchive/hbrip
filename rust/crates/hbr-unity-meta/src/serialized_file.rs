@@ -7,9 +7,20 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MetaError, Result};
-use crate::unityfs::{DirectoryEntry, UnityFsArchive};
+use crate::unityfs::{
+    normalize_and_validate_unity_version, validate_and_sanitize_dir_path, DirectoryEntry,
+    UnityFsArchive,
+};
 
 const DIR_FLAG_SERIALIZED_FILE: u32 = 0x4;
+const RESOURCE_EXTENSIONS: &[&str] = &[".ress", ".resource", ".config", ".xml", ".dat"];
+const MAX_PREALLOC_VEC_CAPACITY: usize = 4096;
+
+/// Returns `true` for known non-SerializedFile resource payload extensions inside UnityFS archives.
+pub(crate) fn is_known_resource_entry(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    RESOURCE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+}
 const CLASS_ID_TEXT_ASSET: i32 = 49;
 const CLASS_ID_MONO_BEHAVIOUR: i32 = 114;
 const CLASS_ID_ASSET_BUNDLE: i32 = 142;
@@ -260,42 +271,87 @@ fn skip_serialized_type(
     Ok(class_id)
 }
 
+fn ab_layout_err(msg: impl Into<String>) -> MetaError {
+    MetaError::unsupported("assetbundle_layout_unsupported", msg)
+}
+
+fn read_ab_utf8_string(cur: &mut Cursor<'_>, max_len: usize) -> Result<String> {
+    let len_i32 = cur
+        .i32()
+        .map_err(|e| ab_layout_err(format!("AssetBundle string len EOF: {e}")))?;
+    if len_i32 < 0 || (len_i32 as usize) > max_len {
+        return Err(ab_layout_err(format!(
+            "implausible AssetBundle string length {len_i32}"
+        )));
+    }
+    let raw = cur
+        .take(len_i32 as usize)
+        .map_err(|e| ab_layout_err(format!("AssetBundle string body EOF: {e}")))?;
+    let s = std::str::from_utf8(raw)
+        .map_err(|e| ab_layout_err(format!("non-UTF8 AssetBundle string: {e}")))?;
+    if s.bytes().any(|b| b == 0) {
+        return Err(ab_layout_err("NUL byte inside AssetBundle string"));
+    }
+    cur.align4()
+        .map_err(|e| ab_layout_err(format!("AssetBundle string alignment EOF: {e}")))?;
+    Ok(s.to_string())
+}
+
 fn parse_asset_bundle_containers(
     raw: &[u8],
     big_endian: bool,
 ) -> Result<Vec<ContainerEntryMeta>> {
     let mut cur = Cursor::new(raw, big_endian);
-    let _name = cur.aligned_string(65_536)?;
+    let _name = read_ab_utf8_string(&mut cur, 65_536)?;
 
     // m_PreloadTable: vector<PPtr<Object>> where each PPtr is (file_id: i32, path_id: i64)
-    let preload_count = cur.i32()?;
+    let preload_count = cur
+        .i32()
+        .map_err(|e| ab_layout_err(format!("m_PreloadTable count EOF: {e}")))?;
     if preload_count < 0 || (preload_count as usize) > MAX_OBJECT_COUNT {
-        return Err(MetaError::corrupt(
-            "invalid_preload_count",
-            format!("invalid m_PreloadTable count {preload_count}"),
-        ));
+        return Err(ab_layout_err(format!(
+            "implausible m_PreloadTable count {preload_count}"
+        )));
     }
     let preload_bytes = (preload_count as usize)
         .checked_mul(12)
-        .ok_or_else(|| MetaError::corrupt("preload_overflow", "m_PreloadTable size overflow"))?;
-    cur.skip(preload_bytes)?;
+        .ok_or_else(|| ab_layout_err("m_PreloadTable size overflow"))?;
+    cur.skip(preload_bytes)
+        .map_err(|e| ab_layout_err(format!("m_PreloadTable body EOF: {e}")))?;
 
     // m_Container: vector<pair<string, AssetInfo>>
     // AssetInfo = { preloadIndex: i32, preloadSize: i32, asset: PPtr{ fileID: i32, pathID: i64 } }
-    let container_count = cur.i32()?;
+    let container_count = cur
+        .i32()
+        .map_err(|e| ab_layout_err(format!("m_Container count EOF: {e}")))?;
     if container_count < 0 || (container_count as usize) > MAX_OBJECT_COUNT {
-        return Err(MetaError::corrupt(
-            "invalid_container_count",
-            format!("invalid m_Container count {container_count}"),
-        ));
+        return Err(ab_layout_err(format!(
+            "implausible m_Container count {container_count}"
+        )));
     }
-    let mut out = Vec::with_capacity((container_count as usize).min(4096));
+    // Each container entry occupies at least 4 (str len) + 4 + 4 + 4 + 8 = 24 bytes.
+    let remaining = raw.len().saturating_sub(cur.pos);
+    let min_container_bytes = (container_count as usize).checked_mul(24);
+    if min_container_bytes.is_none_or(|b| b > remaining) {
+        return Err(ab_layout_err(format!(
+            "implausible m_Container count {container_count} for {remaining} remaining bytes"
+        )));
+    }
+    let mut out = Vec::with_capacity((container_count as usize).min(MAX_PREALLOC_VEC_CAPACITY));
     for _ in 0..(container_count as usize) {
-        let key = cur.aligned_string(65_536)?;
-        let _preload_index = cur.i32()?;
-        let _preload_size = cur.i32()?;
-        let file_id = cur.i32()?;
-        let path_id = cur.i64()?;
+        let key = read_ab_utf8_string(&mut cur, 65_536)?;
+        let _preload_index = cur
+            .i32()
+            .map_err(|e| ab_layout_err(format!("AssetInfo.preloadIndex EOF: {e}")))?;
+        let _preload_size = cur
+            .i32()
+            .map_err(|e| ab_layout_err(format!("AssetInfo.preloadSize EOF: {e}")))?;
+        let file_id = cur
+            .i32()
+            .map_err(|e| ab_layout_err(format!("AssetInfo.asset.fileID EOF: {e}")))?;
+        let path_id = cur
+            .i64()
+            .map_err(|e| ab_layout_err(format!("AssetInfo.asset.pathID EOF: {e}")))?;
         if !key.is_empty() {
             out.push(ContainerEntryMeta {
                 container_path: key,
@@ -312,16 +368,26 @@ pub fn parse_serialized_file_entry(
     archive: &mut UnityFsArchive,
     entry: &DirectoryEntry,
 ) -> Result<Option<SerializedFileMeta>> {
-    // Skip streaming resource payloads (.resS / .resource) and non-SerializedFile entries
-    if (entry.flags & DIR_FLAG_SERIALIZED_FILE) == 0 {
+    let sanitized_path = validate_and_sanitize_dir_path(&entry.path)?;
+
+    // Skip known non-SerializedFile resource payload extensions (.resS, .resource, .config, .xml, .dat).
+    if is_known_resource_entry(&sanitized_path) {
         return Ok(None);
     }
+
+    let has_sf_flag = (entry.flags & DIR_FLAG_SERIALIZED_FILE) != 0;
     if entry.size < 20 {
+        if has_sf_flag {
+            return Err(MetaError::corrupt(
+                "sf_too_small",
+                format!("SerializedFile entry {:?} smaller than 20-byte header", entry.path),
+            ));
+        }
         return Ok(None);
     }
 
     // Read fixed 48-byte header prefix (enough for both legacy 20B and v22 48B header)
-    let hdr_read_len = (entry.size as usize).min(48);
+    let hdr_read_len = entry.size.min(48) as usize;
     let hdr_bytes = archive.read_at(entry.offset, hdr_read_len)?;
     let mut hcur = Cursor::new(&hdr_bytes, true); // SerializedFile header is always big-endian
     let mut metadata_size = hcur.u32()? as u64;
@@ -330,49 +396,114 @@ pub fn parse_serialized_file_entry(
     let mut data_offset = hcur.u32()? as u64;
 
     if !(17..=22).contains(&version) {
+        if !has_sf_flag {
+            return Ok(None);
+        }
         return Err(MetaError::unsupported(
             "unsupported_sf_version",
-            format!("SerializedFile format version {version} in {:?} is outside supported range 17..=22", entry.path),
+            format!(
+                "SerializedFile format version {version} in {:?} is outside supported range 17..=22",
+                entry.path
+            ),
         ));
     }
 
-    let big_endian = hcur.bool()?;
-    hcur.skip(3)?; // reserved
+    let big_endian_byte = hcur.u8()?;
+    let reserved = hcur.take(3)?;
+    if !has_sf_flag && (big_endian_byte > 1 || reserved != [0, 0, 0]) {
+        return Ok(None);
+    }
+    let big_endian = big_endian_byte != 0;
+
     if version >= 22 {
         if hdr_bytes.len() < 48 {
-            return Err(MetaError::corrupt("sf_v22_header_short", "v22 SerializedFile header < 48 bytes"));
+            if !has_sf_flag {
+                return Ok(None);
+            }
+            return Err(MetaError::corrupt(
+                "sf_v22_header_short",
+                "v22 SerializedFile header < 48 bytes",
+            ));
         }
         metadata_size = hcur.u32()? as u64;
-        file_size = hcur.i64()? as u64;
-        data_offset = hcur.i64()? as u64;
+        let file_size_i64 = hcur.i64()?;
+        let data_offset_i64 = hcur.i64()?;
         let _unknown = hcur.i64()?;
+        if file_size_i64 < 0 {
+            if !has_sf_flag {
+                return Ok(None);
+            }
+            return Err(MetaError::corrupt(
+                "sf_negative_file_size",
+                format!("negative SerializedFile file_size {file_size_i64}"),
+            ));
+        }
+        if data_offset_i64 < 0 {
+            if !has_sf_flag {
+                return Ok(None);
+            }
+            return Err(MetaError::corrupt(
+                "sf_negative_data_offset",
+                format!("negative SerializedFile data_offset {data_offset_i64}"),
+            ));
+        }
+        file_size = file_size_i64 as u64;
+        data_offset = data_offset_i64 as u64;
     }
     let header_len = hcur.pos as u64;
 
-    if file_size > entry.size {
-        return Err(MetaError::corrupt(
-            "sf_file_size_exceeds_entry",
-            format!("SerializedFile header file_size {file_size} > entry size {}", entry.size),
-        ));
-    }
-    if metadata_size == 0 || (metadata_size as usize) > MAX_METADATA_BYTES {
-        return Err(MetaError::corrupt(
-            "sf_metadata_size_invalid",
-            format!("invalid SerializedFile metadata size {metadata_size}"),
-        ));
-    }
-    if header_len.saturating_add(metadata_size) > entry.size {
-        return Err(MetaError::corrupt(
-            "sf_metadata_past_eof",
-            "SerializedFile metadata extends past directory entry",
-        ));
+    if !has_sf_flag {
+        // Header probe for entries lacking flag 0x4: require structurally coherent header bounds.
+        if file_size == 0
+            || file_size > entry.size
+            || data_offset > file_size
+            || metadata_size == 0
+            || (metadata_size as usize) > MAX_METADATA_BYTES
+            || header_len.saturating_add(metadata_size) > entry.size
+            || header_len.saturating_add(metadata_size) > file_size
+        {
+            return Ok(None);
+        }
+    } else {
+        if file_size > entry.size {
+            return Err(MetaError::corrupt(
+                "sf_file_size_exceeds_entry",
+                format!(
+                    "SerializedFile header file_size {file_size} > entry size {}",
+                    entry.size
+                ),
+            ));
+        }
+        if data_offset > file_size {
+            return Err(MetaError::corrupt(
+                "sf_data_offset_exceeds_file_size",
+                format!("SerializedFile data_offset {data_offset} > file_size {file_size}"),
+            ));
+        }
+        if metadata_size == 0 || (metadata_size as usize) > MAX_METADATA_BYTES {
+            return Err(MetaError::corrupt(
+                "sf_metadata_size_invalid",
+                format!("invalid SerializedFile metadata size {metadata_size}"),
+            ));
+        }
+        if header_len.saturating_add(metadata_size) > entry.size {
+            return Err(MetaError::corrupt(
+                "sf_metadata_past_eof",
+                "SerializedFile metadata extends past directory entry",
+            ));
+        }
     }
 
     // Read ONLY the metadata block (skipping all texture/mesh payload blocks!)
-    let meta_bytes = archive.read_at(entry.offset + header_len, metadata_size as usize)?;
+    let meta_off = entry
+        .offset
+        .checked_add(header_len)
+        .ok_or_else(|| MetaError::corrupt("sf_meta_offset_overflow", "metadata offset overflow"))?;
+    let meta_bytes = archive.read_at(meta_off, metadata_size as usize)?;
     let mut cur = Cursor::new(&meta_bytes, big_endian);
 
-    let unity_version = cur.cstr(128)?;
+    let raw_unity_version = cur.cstr(128)?;
+    let unity_version = normalize_and_validate_unity_version(&raw_unity_version)?;
     let target_platform = cur.i32()?;
     let enable_type_tree = cur.bool()?;
 
@@ -384,7 +515,8 @@ pub fn parse_serialized_file_entry(
             format!("invalid type count {type_count_i32}"),
         ));
     }
-    let mut type_class_ids = Vec::with_capacity(type_count_i32 as usize);
+    let mut type_class_ids =
+        Vec::with_capacity((type_count_i32 as usize).min(MAX_PREALLOC_VEC_CAPACITY));
     for _ in 0..(type_count_i32 as usize) {
         let cid = skip_serialized_type(&mut cur, version, enable_type_tree, false)?;
         type_class_ids.push(cid);
@@ -398,13 +530,20 @@ pub fn parse_serialized_file_entry(
             format!("invalid object count {obj_count_i32}"),
         ));
     }
-    let mut objects = Vec::with_capacity(obj_count_i32 as usize);
+    let mut objects = Vec::with_capacity((obj_count_i32 as usize).min(MAX_PREALLOC_VEC_CAPACITY));
     let mut asset_bundle_locs: Vec<(u64, u32)> = Vec::new();
     for _ in 0..(obj_count_i32 as usize) {
         cur.align4()?;
         let path_id = cur.i64()?;
         let rel_start = if version >= 22 {
-            cur.i64()? as u64
+            let v = cur.i64()?;
+            if v < 0 {
+                return Err(MetaError::corrupt(
+                    "sf_negative_obj_offset",
+                    format!("negative object byte_start {v}"),
+                ));
+            }
+            v as u64
         } else {
             cur.u32()? as u64
         };
@@ -412,6 +551,18 @@ pub fn parse_serialized_file_entry(
             .checked_add(data_offset)
             .ok_or_else(|| MetaError::corrupt("obj_offset_overflow", "object byte_offset overflow"))?;
         let byte_size = cur.u32()?;
+        let byte_end = byte_offset
+            .checked_add(byte_size as u64)
+            .ok_or_else(|| MetaError::corrupt("obj_end_overflow", "object byte_offset + byte_size overflow"))?;
+        if byte_end > entry.size {
+            return Err(MetaError::corrupt(
+                "sf_obj_past_eof",
+                format!(
+                    "object [{byte_offset}..{byte_end}) exceeds SerializedFile entry size {}",
+                    entry.size
+                ),
+            ));
+        }
         let type_id = cur.i32()?;
         if type_id < 0 || (type_id as usize) >= type_class_ids.len() {
             return Err(MetaError::corrupt(
@@ -453,7 +604,8 @@ pub fn parse_serialized_file_entry(
             format!("invalid externals count {ext_count}"),
         ));
     }
-    let mut external_refs = Vec::with_capacity(ext_count as usize);
+    let mut external_refs =
+        Vec::with_capacity((ext_count as usize).min(MAX_PREALLOC_VEC_CAPACITY));
     for idx in 0..(ext_count as usize) {
         let _temp_empty = cur.cstr(1024)?;
         let guid_bytes = cur.take(16)?;
@@ -491,17 +643,20 @@ pub fn parse_serialized_file_entry(
                 "AssetBundle object extends past SerializedFile entry",
             ));
         }
-        let ab_raw = archive.read_at(entry.offset + byte_offset, byte_size as usize)?;
+        let ab_off = entry
+            .offset
+            .checked_add(byte_offset)
+            .ok_or_else(|| MetaError::corrupt("ab_offset_overflow", "AssetBundle archive offset overflow"))?;
+        let ab_raw = archive.read_at(ab_off, byte_size as usize)?;
         let mut parsed = parse_asset_bundle_containers(&ab_raw, big_endian)?;
         containers.append(&mut parsed);
     }
 
     // Normalize internal_name to basename (matching UnityPy's sf.name)
-    let internal_name = entry
-        .path
-        .rsplit(['/', '\\'])
+    let internal_name = sanitized_path
+        .rsplit('/')
         .next()
-        .unwrap_or(&entry.path)
+        .unwrap_or(&sanitized_path)
         .to_string();
 
     Ok(Some(SerializedFileMeta {
@@ -531,7 +686,7 @@ pub fn extract_text_asset_from_serialized_file(
         ));
     }
 
-    let hdr_read_len = (total_size as usize).min(48);
+    let hdr_read_len = total_size.min(48) as usize;
     let mut hdr_bytes = vec![0u8; hdr_read_len];
     file.read_exact(&mut hdr_bytes)?;
     if hdr_bytes.starts_with(b"UnityFS\0") {
@@ -563,15 +718,35 @@ pub fn extract_text_asset_from_serialized_file(
             ));
         }
         metadata_size = hcur.u32()? as u64;
-        file_size = hcur.i64()? as u64;
-        data_offset = hcur.i64()? as u64;
+        let file_size_i64 = hcur.i64()?;
+        let data_offset_i64 = hcur.i64()?;
         let _unknown = hcur.i64()?;
+        if file_size_i64 < 0 {
+            return Err(MetaError::corrupt(
+                "sf_negative_file_size",
+                format!("negative SerializedFile file_size {file_size_i64}"),
+            ));
+        }
+        if data_offset_i64 < 0 {
+            return Err(MetaError::corrupt(
+                "sf_negative_data_offset",
+                format!("negative SerializedFile data_offset {data_offset_i64}"),
+            ));
+        }
+        file_size = file_size_i64 as u64;
+        data_offset = data_offset_i64 as u64;
     }
     let header_len = hcur.pos as u64;
     if file_size > total_size {
         return Err(MetaError::corrupt(
             "sf_file_size_exceeds_disk",
             format!("SerializedFile header file_size {file_size} > disk size {total_size}"),
+        ));
+    }
+    if data_offset > file_size {
+        return Err(MetaError::corrupt(
+            "sf_data_offset_exceeds_file_size",
+            format!("SerializedFile data_offset {data_offset} > file_size {file_size}"),
         ));
     }
     if metadata_size == 0 || (metadata_size as usize) > MAX_METADATA_BYTES {
@@ -592,7 +767,8 @@ pub fn extract_text_asset_from_serialized_file(
     file.read_exact(&mut meta_bytes)?;
 
     let mut cur = Cursor::new(&meta_bytes, big_endian);
-    let _unity_version = cur.cstr(128)?;
+    let raw_unity_version = cur.cstr(128)?;
+    let _unity_version = normalize_and_validate_unity_version(&raw_unity_version)?;
     let _target_platform = cur.i32()?;
     let enable_type_tree = cur.bool()?;
 
@@ -603,7 +779,8 @@ pub fn extract_text_asset_from_serialized_file(
             format!("invalid type count {type_count_i32}"),
         ));
     }
-    let mut type_class_ids = Vec::with_capacity(type_count_i32 as usize);
+    let mut type_class_ids =
+        Vec::with_capacity((type_count_i32 as usize).min(MAX_PREALLOC_VEC_CAPACITY));
     for _ in 0..(type_count_i32 as usize) {
         let cid = skip_serialized_type(&mut cur, version, enable_type_tree, false)?;
         type_class_ids.push(cid);
@@ -621,7 +798,14 @@ pub fn extract_text_asset_from_serialized_file(
         cur.align4()?;
         let _path_id = cur.i64()?;
         let rel_start = if version >= 22 {
-            cur.i64()? as u64
+            let v = cur.i64()?;
+            if v < 0 {
+                return Err(MetaError::corrupt(
+                    "sf_negative_obj_offset",
+                    format!("negative object byte_start {v}"),
+                ));
+            }
+            v as u64
         } else {
             cur.u32()? as u64
         };
@@ -629,6 +813,15 @@ pub fn extract_text_asset_from_serialized_file(
             .checked_add(data_offset)
             .ok_or_else(|| MetaError::corrupt("obj_offset_overflow", "object byte_offset overflow"))?;
         let byte_size = cur.u32()?;
+        let byte_end = byte_offset
+            .checked_add(byte_size as u64)
+            .ok_or_else(|| MetaError::corrupt("obj_end_overflow", "object byte_offset + byte_size overflow"))?;
+        if byte_end > total_size {
+            return Err(MetaError::corrupt(
+                "sf_obj_past_eof",
+                format!("object [{byte_offset}..{byte_end}) exceeds file size {total_size}"),
+            ));
+        }
         let type_id = cur.i32()?;
         if type_id < 0 || (type_id as usize) >= type_class_ids.len() {
             return Err(MetaError::corrupt(
@@ -691,7 +884,7 @@ mod tests {
     fn push_aligned_str(buf: &mut Vec<u8>, s: &str) {
         buf.extend_from_slice(&(s.len() as i32).to_le_bytes());
         buf.extend_from_slice(s.as_bytes());
-        while buf.len() % 4 != 0 {
+        while !buf.len().is_multiple_of(4) {
             buf.push(0);
         }
     }
@@ -701,7 +894,7 @@ mod tests {
         push_aligned_str(&mut out, name);
         out.extend_from_slice(&(script.len() as i32).to_le_bytes());
         out.extend_from_slice(script);
-        while out.len() % 4 != 0 {
+        while !out.len().is_multiple_of(4) {
             out.push(0);
         }
         out
@@ -726,7 +919,7 @@ mod tests {
 
         meta.extend_from_slice(&2i32.to_le_bytes()); // obj_count = 2
         // Obj 1
-        while meta.len() % 4 != 0 {
+        while !meta.len().is_multiple_of(4) {
             meta.push(0);
         }
         meta.extend_from_slice(&101i64.to_le_bytes());
@@ -734,7 +927,7 @@ mod tests {
         meta.extend_from_slice(&(obj1.len() as u32).to_le_bytes());
         meta.extend_from_slice(&0i32.to_le_bytes());
         // Obj 2
-        while meta.len() % 4 != 0 {
+        while !meta.len().is_multiple_of(4) {
             meta.push(0);
         }
         meta.extend_from_slice(&202i64.to_le_bytes());
@@ -747,7 +940,7 @@ mod tests {
 
         let header_len = 48usize;
         let mut data_offset = header_len + meta.len();
-        while data_offset % 16 != 0 {
+        while !data_offset.is_multiple_of(16) {
             data_offset += 1;
         }
         let total_size = data_offset + obj1.len() + obj2.len();
@@ -786,5 +979,160 @@ mod tests {
         assert!(miss.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_standalone_v22(
+        meta: &[u8],
+        file_size_i64: i64,
+        data_offset_i64: i64,
+        trailing_bytes: usize,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&22u32.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.push(0); // big_endian = false
+        out.extend_from_slice(&[0u8; 3]);
+        out.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+        out.extend_from_slice(&file_size_i64.to_be_bytes());
+        out.extend_from_slice(&data_offset_i64.to_be_bytes());
+        out.extend_from_slice(&0i64.to_be_bytes());
+        out.extend_from_slice(meta);
+        out.resize(out.len() + trailing_bytes, 0);
+        out
+    }
+
+    #[test]
+    fn rejects_negative_i64_offsets_and_bounds_violations_in_standalone_sf() {
+        let dir = std::env::temp_dir().join(format!("hbr_sf_neg_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Minimal metadata with 1 type and 1 object
+        let mut meta_base = Vec::new();
+        meta_base.extend_from_slice(b"0.0.0\0");
+        meta_base.extend_from_slice(&19i32.to_le_bytes());
+        meta_base.push(0); // enable_type_tree = false
+        meta_base.extend_from_slice(&1i32.to_le_bytes()); // type_count = 1
+        meta_base.extend_from_slice(&CLASS_ID_TEXT_ASSET.to_le_bytes());
+        meta_base.push(0);
+        meta_base.extend_from_slice(&(-1i16).to_le_bytes());
+        meta_base.extend_from_slice(&[0u8; 16]);
+        meta_base.extend_from_slice(&1i32.to_le_bytes()); // obj_count = 1
+        while !meta_base.len().is_multiple_of(4) {
+            meta_base.push(0);
+        }
+        let rel_start_pos = meta_base.len() + 8;
+        meta_base.extend_from_slice(&1i64.to_le_bytes()); // path_id
+        meta_base.extend_from_slice(&0i64.to_le_bytes()); // rel_start
+        meta_base.extend_from_slice(&16u32.to_le_bytes()); // byte_size
+        meta_base.extend_from_slice(&0i32.to_le_bytes()); // type_id
+
+        // 1) Negative file_size
+        let p1 = dir.join("neg_fsize.assets");
+        let raw1 = build_standalone_v22(&meta_base, -1, 48, 32);
+        std::fs::write(&p1, &raw1).unwrap();
+        assert!(matches!(
+            extract_text_asset_from_serialized_file(&p1, &["a"]),
+            Err(MetaError::Corrupt { code: "sf_negative_file_size", .. })
+        ));
+
+        // 2) Negative data_offset
+        let p2 = dir.join("neg_doff.assets");
+        let total_len = (48 + meta_base.len() + 32) as i64;
+        let raw2 = build_standalone_v22(&meta_base, total_len, -16, 32);
+        std::fs::write(&p2, &raw2).unwrap();
+        assert!(matches!(
+            extract_text_asset_from_serialized_file(&p2, &["a"]),
+            Err(MetaError::Corrupt { code: "sf_negative_data_offset", .. })
+        ));
+
+        // 3) data_offset > file_size
+        let p3 = dir.join("doff_gt_fsize.assets");
+        let raw3 = build_standalone_v22(&meta_base, total_len, total_len + 16, 32);
+        std::fs::write(&p3, &raw3).unwrap();
+        assert!(matches!(
+            extract_text_asset_from_serialized_file(&p3, &["a"]),
+            Err(MetaError::Corrupt { code: "sf_data_offset_exceeds_file_size", .. })
+        ));
+
+        // 4) Negative object rel_start
+        let mut meta_neg_obj = meta_base.clone();
+        meta_neg_obj[rel_start_pos..rel_start_pos + 8].copy_from_slice(&(-8i64).to_le_bytes());
+        let p4 = dir.join("neg_rel_start.assets");
+        let raw4 = build_standalone_v22(&meta_neg_obj, total_len, (48 + meta_neg_obj.len()) as i64, 32);
+        std::fs::write(&p4, &raw4).unwrap();
+        assert!(matches!(
+            extract_text_asset_from_serialized_file(&p4, &["a"]),
+            Err(MetaError::Corrupt { code: "sf_negative_obj_offset", .. })
+        ));
+
+        // 5) Object byte_offset + byte_size > total_size
+        let mut meta_oob = meta_base.clone();
+        meta_oob[rel_start_pos + 8..rel_start_pos + 12].copy_from_slice(&1024u32.to_le_bytes());
+        let p5 = dir.join("oob_obj.assets");
+        let raw5 = build_standalone_v22(&meta_oob, total_len, (48 + meta_oob.len()) as i64, 32);
+        std::fs::write(&p5, &raw5).unwrap();
+        assert!(matches!(
+            extract_text_asset_from_serialized_file(&p5, &["a"]),
+            Err(MetaError::Corrupt { code: "sf_obj_past_eof", .. })
+        ));
+
+        // 6) Crafted huge type_count in tiny buffer fails with sf_eof without huge pre-allocation
+        let mut meta_dos = Vec::new();
+        meta_dos.extend_from_slice(b"0.0.0\0");
+        meta_dos.extend_from_slice(&19i32.to_le_bytes());
+        meta_dos.push(0);
+        meta_dos.extend_from_slice(&(MAX_TYPE_COUNT as i32).to_le_bytes());
+        let p6 = dir.join("dos_counts.assets");
+        let dos_total = (48 + meta_dos.len()) as i64;
+        let raw6 = build_standalone_v22(&meta_dos, dos_total, dos_total, 0);
+        std::fs::write(&p6, &raw6).unwrap();
+        assert!(matches!(
+            extract_text_asset_from_serialized_file(&p6, &["a"]),
+            Err(MetaError::Corrupt { code: "sf_eof", .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn assetbundle_layout_drift_returns_unsupported() {
+        // 1) Unexpected EOF inside AssetBundle body
+        let truncated = vec![4, 0, 0, 0, b'a', b'b'];
+        assert!(matches!(
+            parse_asset_bundle_containers(&truncated, false),
+            Err(MetaError::Unsupported {
+                code: "assetbundle_layout_unsupported",
+                ..
+            })
+        ));
+
+        // 2) Implausible container_count vs remaining bytes
+        let mut bad_count = Vec::new();
+        push_aligned_str(&mut bad_count, "bundle");
+        bad_count.extend_from_slice(&0i32.to_le_bytes()); // preload_count = 0
+        bad_count.extend_from_slice(&100_000i32.to_le_bytes()); // container_count = 100k
+        assert!(matches!(
+            parse_asset_bundle_containers(&bad_count, false),
+            Err(MetaError::Unsupported {
+                code: "assetbundle_layout_unsupported",
+                ..
+            })
+        ));
+
+        // 3) Invalid UTF-8 bytes inside AssetBundle name
+        let mut bad_utf8 = Vec::new();
+        bad_utf8.extend_from_slice(&4i32.to_le_bytes());
+        bad_utf8.extend_from_slice(&[0xFF, 0xFE, 0xFD, 0xFC]);
+        bad_utf8.extend_from_slice(&0i32.to_le_bytes());
+        bad_utf8.extend_from_slice(&0i32.to_le_bytes());
+        assert!(matches!(
+            parse_asset_bundle_containers(&bad_utf8, false),
+            Err(MetaError::Unsupported {
+                code: "assetbundle_layout_unsupported",
+                ..
+            })
+        ));
     }
 }

@@ -51,7 +51,7 @@ pub struct CatalogSummary {
 struct Reader<'a> {
     data: &'a [u8],
     version: i32,
-    str_cache: HashMap<u32, String>,
+    str_cache: HashMap<(u32, char), String>,
 }
 
 impl<'a> Reader<'a> {
@@ -159,7 +159,8 @@ impl<'a> Reader<'a> {
         if enc_off == U32_MAX {
             return Ok(None);
         }
-        if let Some(cached) = self.str_cache.get(&enc_off) {
+        let key = (enc_off, sep);
+        if let Some(cached) = self.str_cache.get(&key) {
             return Ok(Some(cached.clone()));
         }
         let unicode = (enc_off & 0x8000_0000) != 0;
@@ -170,7 +171,7 @@ impl<'a> Reader<'a> {
         } else {
             self.read_basic_string(off, unicode)?
         };
-        self.str_cache.insert(enc_off, val.clone());
+        self.str_cache.insert(key, val.clone());
         Ok(Some(val))
     }
 
@@ -403,4 +404,68 @@ pub fn parse_catalog_summary_bytes(data: &[u8]) -> Result<(CatalogSummary, BTree
 pub fn parse_catalog_summary_file(path: &Path) -> Result<(CatalogSummary, BTreeMap<String, CatalogBundleEntry>)> {
     let bytes = fs::read(path)?;
     parse_catalog_summary_bytes(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn str_cache_isolates_separators_for_same_encoded_offset() {
+        // Build a synthetic byte buffer with two basic strings ("Bar", "Foo") and a
+        // 2-node dynamic string chain (v2 reverses parts -> ["Foo", "Bar"]).
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&[0u8; 4]); // padding so offsets >= 4
+
+        // Basic string 1: "Bar" (len prefixed at off - 4)
+        buf.extend_from_slice(&3i32.to_le_bytes());
+        let bar_off = buf.len() as u32;
+        buf.extend_from_slice(b"Bar");
+        buf.push(0); // align
+
+        // Basic string 2: "Foo"
+        buf.extend_from_slice(&3i32.to_le_bytes());
+        let foo_off = buf.len() as u32;
+        buf.extend_from_slice(b"Foo");
+        buf.push(0);
+
+        // Node 2 (tail): part = "Foo", next = U32_MAX
+        let node2_off = buf.len() as u32;
+        buf.extend_from_slice(&foo_off.to_le_bytes());
+        buf.extend_from_slice(&U32_MAX.to_le_bytes());
+
+        // Node 1 (head): part = "Bar", next = node2_off
+        let node1_off = buf.len() as u32;
+        buf.extend_from_slice(&bar_off.to_le_bytes());
+        buf.extend_from_slice(&node2_off.to_le_bytes());
+
+        let dyn_enc_off = node1_off | 0x4000_0000;
+        let mut r = Reader::new(&buf);
+        assert_eq!(
+            r.read_encoded_string(dyn_enc_off, '/').unwrap().as_deref(),
+            Some("Foo/Bar")
+        );
+        assert_eq!(
+            r.read_encoded_string(dyn_enc_off, '.').unwrap().as_deref(),
+            Some("Foo.Bar")
+        );
+        assert_eq!(
+            r.read_encoded_string(dyn_enc_off, '_').unwrap().as_deref(),
+            Some("Foo_Bar")
+        );
+        // 2 cached leaf parts ("Foo", "Bar") + 3 distinct (dyn_enc_off, sep) entries
+        assert_eq!(r.str_cache.len(), 5);
+        assert_eq!(
+            r.str_cache.get(&(dyn_enc_off, '/')).map(String::as_str),
+            Some("Foo/Bar")
+        );
+        assert_eq!(
+            r.str_cache.get(&(dyn_enc_off, '.')).map(String::as_str),
+            Some("Foo.Bar")
+        );
+        assert_eq!(
+            r.str_cache.get(&(dyn_enc_off, '_')).map(String::as_str),
+            Some("Foo_Bar")
+        );
+    }
 }
