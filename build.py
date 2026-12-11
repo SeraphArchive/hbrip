@@ -1,11 +1,14 @@
-"""Validate and package hbrip Windows x64 distributions with notices and checksums.
+"""Validate and package hbrip native distributions with notices and checksums.
 
 Supports split native distribution (03 §7):
-  * ``core``: native Rust ``hbrip.exe`` + ``hbr-unity-meta.exe`` + MasterBin schema
+  * ``core``: native Rust ``hbrip`` + ``hbr-unity-meta`` + MasterBin schema
   * ``worker``: directory-based (onedir) Python UnityPy Worker component with
     ``component.json`` SHA-256 manifest for offline ``hbrip components install``
   * ``split`` (default): builds both ``core`` and ``worker`` archives
   * ``legacy-onefile``: preserves the original PyInstaller onefile archive
+
+Official release packages target ``windows-x64``; non-Windows hosts build
+matching platform archives with a warning.
 """
 from __future__ import annotations
 
@@ -15,7 +18,7 @@ import importlib.metadata as metadata
 import json
 import marshal
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import platform
 import re
 import shutil
@@ -31,6 +34,25 @@ from check_source import ROOT, check
 
 def run(*args, **kwargs):
     subprocess.run(args, cwd=ROOT, check=True, **kwargs)
+
+
+def detect_platform() -> tuple[str, str]:
+    """Return ``(platform_tag, exe_suffix)``, e.g. ``('windows-x64', '.exe')``."""
+    machine = platform.machine().lower()
+    arch_map = {
+        "amd64": "x64",
+        "x86_64": "x64",
+        "arm64": "arm64",
+        "aarch64": "arm64",
+    }
+    arch = arch_map.get(machine, machine or "unknown")
+    if sys.platform == "win32":
+        return f"windows-{arch}", ".exe"
+    if sys.platform == "darwin":
+        return f"macos-{arch}", ""
+    if sys.platform.startswith("linux"):
+        return f"linux-{arch}", ""
+    return f"{sys.platform}-{arch}", ""
 
 
 def sha256_file(path: Path) -> str:
@@ -66,13 +88,31 @@ def collect_notices(stage: Path):
             shutil.copyfile(dist.locate_file(item), target)
             names.append(target.relative_to(directory).as_posix())
         inventory.append({"name": name, "version": dist.version, "notices": names})
-    python_license = Path(sys.base_prefix) / "LICENSE.txt"
-    if not python_license.is_file():
+    python_license_candidates = (
+        Path(sys.base_prefix) / "LICENSE.txt",
+        Path(sys.base_prefix) / "LICENSE",
+        Path(sys.base_prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "LICENSE.txt",
+    )
+    python_license = next((p for p in python_license_candidates if p.is_file()), None)
+    if python_license is not None:
+        shutil.copyfile(python_license, directory / "Python-LICENSE.txt")
+        inventory.append({"name": "Python", "version": platform.python_version(),
+                          "notices": ["Python-LICENSE.txt"]})
+    elif sys.platform == "win32":
         raise SystemExit("Python distribution LICENSE.txt is required for packaging")
-    shutil.copyfile(python_license, directory / "Python-LICENSE.txt")
-    inventory.append({"name": "Python", "version": platform.python_version(),
-                      "notices": ["Python-LICENSE.txt"]})
+    else:
+        print(
+            "Warning: Python distribution LICENSE.txt not found under sys.base_prefix; omitting Python notice.",
+            file=sys.stderr,
+        )
     (directory / "dependencies.json").write_text(json.dumps(inventory, indent=2) + "\n", encoding="utf-8")
+
+
+def run_validation():
+    """Run Rust tests and release build before pytest so Rust CLI/RPC tests never skip."""
+    run("cargo", "test", "--workspace", "--locked", "--manifest-path", "rust/Cargo.toml")
+    run("cargo", "build", "--release", "--locked", "--manifest-path", "rust/Cargo.toml")
+    run(sys.executable, "-m", "pytest", "-q", "-ra")
 
 
 def smoke_legacy(executable: Path):
@@ -83,9 +123,21 @@ def smoke_legacy(executable: Path):
     run(str(executable), "--self-check", timeout=90)
 
 
-def smoke_rust_core(executable: Path):
-    for args in (("--help",), ("--version",), ("components", "status", "--json")):
-        run(str(executable), *args, stdout=subprocess.DEVNULL, timeout=15)
+def smoke_rust_core(executable: Path, *, cwd: Path | None = None):
+    work_dir = cwd or ROOT
+    for args in (("--help",), ("--version",), ("components", "status", "--json"), ("--self-check",)):
+        subprocess.run([str(executable), *args], cwd=work_dir, stdout=subprocess.DEVNULL, timeout=15, check=True)
+    proc = subprocess.run(
+        [str(executable), "--json", "--self-check"],
+        cwd=work_dir,
+        text=True,
+        capture_output=True,
+        timeout=15,
+        check=True,
+    )
+    doc = json.loads(proc.stdout)
+    if not doc.get("ok") or not doc.get("masterbin_schema"):
+        raise SystemExit(f"Rust core self-check failed: {doc}")
 
 
 def smoke_worker_dir(worker_exe: Path):
@@ -98,20 +150,33 @@ def smoke_worker_dir(worker_exe: Path):
         timeout=60,
         check=True,
     )
-    line = proc.stdout.strip().splitlines()[0]
-    resp = json.loads(line)
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    if not lines:
+        raise SystemExit(f"Worker smoke check produced no output; stderr={proc.stderr}")
+    resp = json.loads(lines[0])
     if not resp.get("ok") or resp.get("result", {}).get("protocol") != "1.0":
         raise SystemExit(f"Worker smoke check failed: {resp}")
+    # Exercise bundled UnityPy/native texture decoding, zhconv, and the shipped schema.
+    subprocess.run(
+        [str(worker_exe), "--legacy-cli", "--self-check"],
+        cwd=worker_exe.parent,
+        timeout=90,
+        check=True,
+    )
 
 
-def check_frozen_paths(executable: Path):
+def check_frozen_paths(
+    executable: Path,
+    *,
+    entry_name: str = "entry",
+    own_prefixes: tuple[str, ...] = ("hbrip",),
+):
     from PyInstaller.archive.readers import CArchiveReader
-    from pathlib import PureWindowsPath
 
     def inspect_code(code):
         filename = code.co_filename
-        if Path(filename).is_absolute() or PureWindowsPath(filename).is_absolute():
-            raise SystemExit("Absolute source filename in frozen Python code")
+        if PurePosixPath(filename).is_absolute() or PureWindowsPath(filename).is_absolute():
+            raise SystemExit(f"Absolute source filename in frozen Python code ({Path(filename).name})")
         for value in code.co_consts:
             if isinstance(value, types.CodeType):
                 inspect_code(value)
@@ -121,13 +186,25 @@ def check_frozen_paths(executable: Path):
     test_modules = ("Crypto.SelfTest", "fsspec.conftest", "fsspec.tests", "pytest", "_pytest")
     if any(name == prefix or name.startswith(prefix + ".") for name in modules.toc for prefix in test_modules):
         raise SystemExit("Development/test-only modules found in frozen archive")
-    own_modules = [name for name in modules.toc if name == "hbrip" or name.startswith("hbrip.")]
+    own_modules = [
+        name
+        for name in modules.toc
+        if any(name == prefix or name.startswith(prefix + ".") for prefix in own_prefixes)
+    ]
     if not own_modules:
-        raise SystemExit("Frozen archive contains no hbrip modules")
+        raise SystemExit(f"Frozen archive contains no expected modules ({', '.join(own_prefixes)})")
+    checked = 0
     for name in own_modules:
-        inspect_code(modules.extract(name))
-    inspect_code(marshal.loads(archive.extract("entry")))
-    print(f"Frozen source paths checked ({len(own_modules)} modules).")
+        code = modules.extract(name)
+        if code is None:
+            # PEP 420 namespace packages (PYZ_ITEM_NSPKG) have no bytecode blob.
+            continue
+        inspect_code(code)
+        checked += 1
+    if checked == 0:
+        raise SystemExit(f"Frozen archive contains no bytecode modules ({', '.join(own_prefixes)})")
+    inspect_code(marshal.loads(archive.extract(entry_name)))
+    print(f"Frozen source paths checked ({checked} modules).")
 
 
 def scan_stage(stage: Path):
@@ -143,7 +220,7 @@ def scan_stage(stage: Path):
 
 def write_zip_with_sha256(stage: Path, archive: Path) -> Path:
     archive.parent.mkdir(parents=True, exist_ok=True)
-    partial = archive.with_suffix(".zip.part")
+    partial = archive.with_name(archive.name + ".part")
     try:
         with zipfile.ZipFile(partial, "w", zipfile.ZIP_DEFLATED) as package:
             for path in sorted(stage.rglob("*")):
@@ -153,39 +230,65 @@ def write_zip_with_sha256(stage: Path, archive: Path) -> Path:
     finally:
         partial.unlink(missing_ok=True)
     digest = sha256_file(archive)
-    archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n", encoding="ascii")
-    print(f"Package: {archive.relative_to(ROOT)}")
+    archive.with_name(archive.name + ".sha256").write_text(f"{digest}  {archive.name}\n", encoding="ascii")
+    display = archive.relative_to(ROOT) if archive.is_relative_to(ROOT) else archive
+    print(f"Package: {display}")
     return archive
 
 
-def build_rust_core_package(version: str, destination: Path) -> Path:
-    run("cargo", "build", "--release", "--manifest-path", "rust/Cargo.toml", "--bin", "hbrip", "--bin", "hbr-unity-meta")
-    hbrip_exe = ROOT / "rust" / "target" / "release" / "hbrip.exe"
-    meta_exe = ROOT / "rust" / "target" / "release" / "hbr-unity-meta.exe"
-    smoke_rust_core(hbrip_exe)
+def build_rust_core_package(version: str, destination: Path, platform_tag: str, exe_suffix: str) -> Path:
+    run(
+        "cargo", "build", "--release", "--locked",
+        "--manifest-path", "rust/Cargo.toml",
+        "--bin", "hbrip", "--bin", "hbr-unity-meta",
+    )
+    hbrip_name = f"hbrip{exe_suffix}"
+    meta_name = f"hbr-unity-meta{exe_suffix}"
+    hbrip_exe = ROOT / "rust" / "target" / "release" / hbrip_name
+    meta_exe = ROOT / "rust" / "target" / "release" / meta_name
 
-    archive = destination / f"hbrip-{version}-windows-x64-core.zip"
+    archive = destination / f"hbrip-{version}-{platform_tag}-core.zip"
     with tempfile.TemporaryDirectory(prefix="hbrip-core-pkg-") as temp:
         stage = Path(temp)
         for name in ("README.md", "LICENSE"):
             shutil.copyfile(ROOT / name, stage / name)
-        shutil.copyfile(hbrip_exe, stage / "hbrip.exe")
-        shutil.copyfile(meta_exe, stage / "hbr-unity-meta.exe")
+        shutil.copy2(hbrip_exe, stage / hbrip_name)
+        shutil.copy2(meta_exe, stage / meta_name)
         shutil.copyfile(ROOT / "hbrip" / "masterbin_schema.json", stage / "masterbin_schema.json")
+        smoke_rust_core(stage / hbrip_name, cwd=stage)
+        subprocess.run(
+            [str(stage / meta_name), "--help"],
+            cwd=stage,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=True,
+        )
+        scan_stage(stage)
         return write_zip_with_sha256(stage, archive)
 
 
-def build_worker_component_package(version: str, destination: Path, upx_args: list[str], build_env: dict) -> Path:
+def build_worker_component_package(
+    version: str,
+    destination: Path,
+    upx_args: list[str],
+    build_env: dict,
+    platform_tag: str,
+    exe_suffix: str,
+) -> Path:
     run(sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", *upx_args, "hbrip-worker.spec", env=build_env)
     worker_dir = ROOT / "dist" / "hbrip-unitypy-worker"
-    worker_exe = worker_dir / "hbrip-unitypy-worker.exe"
+    worker_name = f"hbrip-unitypy-worker{exe_suffix}"
+    worker_exe = worker_dir / worker_name
     smoke_worker_dir(worker_exe)
+    check_frozen_paths(worker_exe, entry_name="worker_entry", own_prefixes=("hbrip", "backends"))
 
-    archive = destination / f"hbrip-worker-unitypy-{version}-windows-x64.zip"
+    archive = destination / f"hbrip-worker-unitypy-{version}-{platform_tag}.zip"
     with tempfile.TemporaryDirectory(prefix="hbrip-worker-pkg-") as temp:
         stage = Path(temp)
         shutil.copytree(worker_dir, stage, dirs_exist_ok=True)
         collect_notices(stage)
+        scan_stage(stage)
         files_sha = {}
         for path in sorted(stage.rglob("*")):
             if path.is_file():
@@ -194,25 +297,32 @@ def build_worker_component_package(version: str, destination: Path, upx_args: li
         manifest = {
             "name": "unitypy",
             "version": version,
-            "platform": "windows-x64",
-            "entrypoint": "hbrip-unitypy-worker.exe",
+            "platform": platform_tag,
+            "entrypoint": worker_name,
             "files": files_sha,
         }
         (stage / "component.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         return write_zip_with_sha256(stage, archive)
 
 
-def build_legacy_onefile_package(version: str, destination: Path, upx_args: list[str], build_env: dict) -> Path:
+def build_legacy_onefile_package(
+    version: str,
+    destination: Path,
+    upx_args: list[str],
+    build_env: dict,
+    platform_tag: str,
+    exe_suffix: str,
+) -> Path:
     run(sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", *upx_args, "hbrip.spec", env=build_env)
-    executable = ROOT / "dist" / "hbrip.exe"
+    executable = ROOT / "dist" / f"hbrip{exe_suffix}"
     smoke_legacy(executable)
     check_frozen_paths(executable)
-    archive = destination / f"hbrip-{version}-windows-x64.zip"
+    archive = destination / f"hbrip-{version}-{platform_tag}.zip"
     with tempfile.TemporaryDirectory(prefix="hbrip-package-") as temp:
         stage = Path(temp)
         for name in ("README.md", "LICENSE"):
             shutil.copyfile(ROOT / name, stage / name)
-        shutil.copyfile(executable, stage / executable.name)
+        shutil.copy2(executable, stage / executable.name)
         collect_notices(stage)
         scan_stage(stage)
         return write_zip_with_sha256(stage, archive)
@@ -229,11 +339,15 @@ def main():
     parser.add_argument("--skip-tests", action="store_true", help="Local packaging iteration only")
     parser.add_argument("--version", help="Require this release version to match pyproject.toml")
     compression = parser.add_mutually_exclusive_group()
-    compression.add_argument("--upx-dir", type=Path, help="Directory containing upx.exe")
+    compression.add_argument("--upx-dir", type=Path, help="Directory containing upx executable")
     compression.add_argument("--no-upx", action="store_true", help="Disable optional native-library compression")
     args = parser.parse_args()
-    if sys.platform != "win32" or platform.machine().lower() not in {"amd64", "x86_64"}:
-        parser.error("Executable packages must be built on Windows x64")
+    platform_tag, exe_suffix = detect_platform()
+    if platform_tag != "windows-x64":
+        print(
+            f"Warning: official release packages target windows-x64; building for {platform_tag}.",
+            file=sys.stderr,
+        )
     version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:[A-Za-z0-9.-]*)", version):
         parser.error("Unsafe package version")
@@ -241,24 +355,24 @@ def main():
         parser.error("Release version does not match pyproject.toml")
     upx_args = []
     if args.upx_dir is not None:
-        if not (args.upx_dir / "upx.exe").is_file():
-            parser.error("--upx-dir must contain upx.exe")
+        upx_bin = f"upx{exe_suffix}"
+        if not (args.upx_dir / upx_bin).is_file():
+            parser.error(f"--upx-dir must contain {upx_bin}")
         upx_args = ["--upx-dir", str(args.upx_dir.resolve())]
     build_env = os.environ.copy()
     build_env["HBRIP_NO_UPX"] = "1" if args.no_upx else "0"
     check()
     if not args.skip_tests:
-        run(sys.executable, "-m", "pytest", "-q", "-ra")
-        run("cargo", "test", "--manifest-path", "rust/Cargo.toml")
+        run_validation()
 
     destination = ROOT / "dist" / "releases"
     destination.mkdir(parents=True, exist_ok=True)
     if args.mode in ("split", "core"):
-        build_rust_core_package(version, destination)
+        build_rust_core_package(version, destination, platform_tag, exe_suffix)
     if args.mode in ("split", "worker"):
-        build_worker_component_package(version, destination, upx_args, build_env)
+        build_worker_component_package(version, destination, upx_args, build_env, platform_tag, exe_suffix)
     if args.mode == "legacy-onefile":
-        build_legacy_onefile_package(version, destination, upx_args, build_env)
+        build_legacy_onefile_package(version, destination, upx_args, build_env, platform_tag, exe_suffix)
 
 
 if __name__ == "__main__":

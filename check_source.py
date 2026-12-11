@@ -8,7 +8,7 @@ import subprocess
 import tokenize
 
 ROOT = Path(__file__).resolve().parent
-TEXT = {".py", ".md", ".toml", ".lock", ".json", ".yml", ".yaml", ".spec", ".rs"}
+TEXT = {".py", ".md", ".toml", ".lock", ".json", ".yml", ".yaml", ".spec", ".rs", ".manifest"}
 DRIVE = re.compile(r"\b[A-Za-z]:[\\/]")
 HOST = re.compile(r"(?<![\w\x3a\x2f])\x2f(?:home|Users|mnt|workspace|tmp|opt|var|etc|usr)(?:\x2f|\b)")
 UNC = re.compile(r"(?<!\\)\\{2,4}[A-Za-z0-9_.-]+\\{1,2}[A-Za-z0-9_.-]+")
@@ -23,10 +23,16 @@ def public_files():
              "--cached", "--others", "--exclude-standard"], cwd=ROOT)
         return sorted({ROOT / name.decode("utf-8") for name in raw.split(b"\0") if name})
     files = [ROOT / name for name in ("README.md", "LICENSE", "AGENTS.md", "pyproject.toml",
-             "uv.lock", "entry.py", "hbrip.spec", "build.py", "check_source.py", ".gitignore")]
-    for name in ("hbrip", "docs", "tests", ".github"):
-        files.extend(p for p in (ROOT / name).rglob("*") if p.is_file()
+             "uv.lock", "entry.py", "hbrip.spec", "hbrip-worker.spec", "build.py",
+             "check_source.py", ".gitignore")]
+    for name in ("hbrip", "backends", "rust", "docs", "tests", ".github"):
+        base = ROOT / name
+        if not base.exists():
+            continue
+        files.extend(p for p in base.rglob("*") if p.is_file()
                      and "__pycache__" not in p.parts
+                     and p.suffix not in {".pyc", ".pyo", ".pyd"}
+                     and not (name == "rust" and "target" in p.relative_to(base).parts)
                      and ("fixtures" not in p.parts or p.name == "README.md"))
     files.extend(ROOT / "tools" / name for name in (
         "gen_masterbin_schema.py", "gen_schema_from_dumpcs.py", "probe_catalog.py"))

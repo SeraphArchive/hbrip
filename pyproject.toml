@@ -23,4 +23,5 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["hbrip"]
 [tool.hatch.build.targets.sdist]
-include = ["/hbrip", "/tests/*.py", "/tests/fixtures/README.md", "/tools/gen_masterbin_schema.py", "/tools/gen_schema_from_dumpcs.py", "/tools/probe_catalog.py", "/docs/*.md", "/entry.py", "/hbrip.spec", "/build.py", "/check_source.py", "/pyproject.toml", "/uv.lock", "/README.md", "/LICENSE", "/AGENTS.md", "/.gitignore", "/.github/workflows/*.yml", "/.github/actions/setup-upx/action.yml"]
+include = ["/hbrip", "/backends", "/rust", "/tests/*.py", "/tests/fixtures/README.md", "/tools/gen_masterbin_schema.py", "/tools/gen_schema_from_dumpcs.py", "/tools/probe_catalog.py", "/docs/*.md", "/entry.py", "/hbrip.spec", "/hbrip-worker.spec", "/build.py", "/check_source.py", "/pyproject.toml", "/uv.lock", "/README.md", "/LICENSE", "/AGENTS.md", "/.gitignore", "/.github/workflows/*.yml", "/.github/actions/setup-upx/action.yml"]
+exclude = ["/rust/target", "**/__pycache__", "**/*.py[cod]"]

@@ -30,6 +30,8 @@ jobs:
           version: '0.11.2'
           python-version: '3.14'
           enable-cache: true
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
       - name: Set up UPX
         id: upx
         uses: ./.github/actions/setup-upx
@@ -40,7 +42,7 @@ jobs:
           UPX_DIR: ${{ steps.upx.outputs.directory }}
         run: |
           $version = $env:RELEASE_TAG -replace '^hbrip-v', ''
-          uv run --locked python build.py --version $version --upx-dir "$env:UPX_DIR"
+          uv run --locked python build.py --mode split --version $version --upx-dir "$env:UPX_DIR"
           if ($LASTEXITCODE -ne 0) { throw 'Release validation or packaging failed.' }
       - name: Attach assets to published release
         env:
@@ -48,8 +50,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           $version = $env:RELEASE_TAG -replace '^hbrip-v', ''
-          $package = Join-Path 'dist/releases' "hbrip-$version-windows-x64.zip"
-          $assets = @($package, "$package.sha256")
+          $corePackage = Join-Path 'dist/releases' "hbrip-$version-windows-x64-core.zip"
+          $workerPackage = Join-Path 'dist/releases' "hbrip-worker-unitypy-$version-windows-x64.zip"
+          $assets = @(
+            $corePackage,
+            "$corePackage.sha256",
+            $workerPackage,
+            "$workerPackage.sha256"
+          )
           foreach ($asset in $assets) {
             if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Missing release asset: $asset" }
           }
