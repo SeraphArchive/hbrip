@@ -6,35 +6,73 @@
 pub mod lock;
 pub mod schema;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::mpsc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use hbr_asset_types::{
-    utc_now_iso, AssetError, AssetMetadata, AssetPage, AssetQuery, AssetRef,
-    AssetResult, AssetSummary, Availability, CatalogSource, ContentVersion, DependencyStatus,
-    IndexCoverage, MissingDependency, ObjectMetaSummary, QueryKind, SortOrder,
+    utc_now_iso, AssetError, AssetMetadata, AssetPage, AssetQuery, AssetRef, AssetResult,
+    AssetSummary, Availability, CatalogSource, ContentVersion, DependencyStatus, IndexCoverage,
+    MissingDependency, ObjectMetaSummary, QueryKind, SortOrder,
 };
 use hbr_catalog::{
-    sound_file_hash_name, BundleResolutionReport, Catalog, EffectiveCatalogSelection,
+    is_sound_backed_relative_path, sound_file_hash_name, BundleResolutionReport, Catalog,
+    EffectiveCatalogSelection, RoutingDiscrepancy,
 };
 use hbr_media::{inspect_media_file, CriKind};
 use hbr_unity_meta::{scan_bundle, BundleScanOutput};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::lock::SingleWriterLock;
 use crate::schema::{
     class_id_to_name, class_name_to_id, L0_PARSER_REVISION, L1_PARSER_REVISION, L2_PARSER_REVISION,
     SCHEMA_SQL, SCHEMA_VERSION, STANDARD_UNITY_CLASSES,
 };
+
+type FileStamp = (u64, i128);
+type RawL1WorkItem = (
+    i64,
+    String,
+    u64,
+    Option<FileStamp>,
+    Option<std::result::Result<BundleScanOutput, hbr_unity_meta::error::MetaError>>,
+    Option<FileStamp>,
+    Option<Vec<u8>>,
+);
+type MediaQueryRow = (
+    String,
+    String,
+    String,
+    String,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+type AddrMetaRow = (
+    i64,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+    i64,
+    i64,
+);
+type DepQueryRow = (i64, String, Option<String>, Option<String>, String, i64, i64);
+type BundleVersionLookup = (i64, String, Option<String>, u64, u32, Availability);
+type DerivedCacheEntry = (Option<String>, Option<serde_json::Value>);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct L0IngestSummary {
@@ -50,16 +88,28 @@ pub struct L0IngestSummary {
     pub routing_mode: String,
     #[serde(default)]
     pub local_assets_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_assets_error: Option<String>,
     #[serde(default)]
     pub discrepancy_count: usize,
     #[serde(default)]
     pub matched_sound_files: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discrepancies_sample: Vec<RoutingDiscrepancy>,
     pub total_bundles: usize,
     pub new_bundles: usize,
     pub reused_indexed_bundles: usize,
     pub addresses_count: usize,
     pub dependencies_count: usize,
     pub availability_counts: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct L1ScanProgress {
+    pub scanned: u64,
+    pub total: Option<u64>,
+    pub failed: u64,
+    pub bytes_read: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -73,9 +123,22 @@ pub struct L1ScanSummary {
     pub failed: usize,
     pub unsupported: usize,
     pub pending_remaining: usize,
+    #[serde(default)]
+    pub bytes_read: u64,
     pub cancelled: bool,
     #[serde(default)]
     pub paused: bool,
+    #[serde(default)]
+    pub version_changed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpaceStats {
+    pub page_size: u64,
+    pub page_count: u64,
+    pub freelist_count: u64,
+    pub total_bytes: u64,
+    pub reclaimable_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +218,7 @@ pub struct AssetIndexDb {
     path: PathBuf,
     conn: Connection,
     read_only: bool,
+    l0_revision_changed: bool,
     _writer_lock: Option<SingleWriterLock>,
 }
 
@@ -169,23 +233,26 @@ impl AssetIndexDb {
             fs::create_dir_all(parent)?;
         }
         let writer_lock = SingleWriterLock::acquire(&path, Duration::from_secs(10))?;
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )
         .map_err(map_sql_err)?;
         conn.busy_timeout(Duration::from_secs(10))
             .map_err(map_sql_err)?;
+        // Enable WAL when filesystem supports it, with bounded checkpoint/file growth (02 §5)
+        let _ = conn.execute_batch("PRAGMA journal_mode=WAL;");
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
+            "PRAGMA synchronous=NORMAL;
              PRAGMA foreign_keys=ON;
              PRAGMA temp_store=MEMORY;
-             PRAGMA cache_size=-65536;",
+             PRAGMA cache_size=-65536;
+             PRAGMA wal_autocheckpoint=1000;
+             PRAGMA journal_size_limit=67108864;",
         )
         .map_err(map_sql_err)?;
 
-        Self::verify_or_init_schema(&conn)?;
+        let l0_revision_changed = Self::verify_or_init_schema(&mut conn)?;
         // Crash recovery: reset any bundle left in 'indexing' to 'pending'.
         conn.execute(
             "UPDATE bundle SET status = 'pending' WHERE status = 'indexing'",
@@ -197,6 +264,7 @@ impl AssetIndexDb {
             path,
             conn,
             read_only: false,
+            l0_revision_changed,
             _writer_lock: Some(writer_lock),
         })
     }
@@ -218,6 +286,7 @@ impl AssetIndexDb {
             path,
             conn,
             read_only: true,
+            l0_revision_changed: false,
             _writer_lock: None,
         })
     }
@@ -242,7 +311,9 @@ impl AssetIndexDb {
         Ok(())
     }
 
-    fn verify_or_init_schema(conn: &Connection) -> AssetResult<()> {
+    /// Atomically initialize or migrate schema v1 -> v2 inside an IMMEDIATE transaction.
+    /// Returns `true` if `l0_parser_revision` in the DB was older than `L0_PARSER_REVISION`.
+    fn verify_or_init_schema(conn: &mut Connection) -> AssetResult<bool> {
         let has_meta: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
@@ -250,52 +321,84 @@ impl AssetIndexDb {
                 |r| r.get(0),
             )
             .map_err(map_sql_err)?;
+        let mut prev_l0_rev: Option<i64> = None;
         if has_meta {
-            Self::check_schema_version_ro(conn)?;
+            let ver_val: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'schema_version'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?;
+            if let Some(v) = ver_val {
+                let parsed = v.parse::<u32>().unwrap_or(0);
+                // Allow v1 -> v2 upgrade; reject unknown/future versions cleanly
+                if parsed == 0 || parsed > SCHEMA_VERSION {
+                    return Err(AssetError::protocol_mismatch(format!(
+                        "incompatible index schema_version {parsed} (supported <= {SCHEMA_VERSION})"
+                    )));
+                }
+            }
+            prev_l0_rev = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'l0_parser_revision'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?
+                .and_then(|s| s.parse::<i64>().ok());
         }
-        conn.execute_batch(SCHEMA_SQL).map_err(map_sql_err)?;
-        Self::migrate_catalog_snapshot_columns(conn)?;
+
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        tx.execute_batch(SCHEMA_SQL).map_err(map_sql_err)?;
+        Self::migrate_catalog_snapshot_columns(&tx)?;
+        Self::migrate_media_file_columns(&tx)?;
         let now = utc_now_iso();
-        conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?1)",
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?1)",
             params![SCHEMA_VERSION.to_string()],
         )
         .map_err(map_sql_err)?;
-        conn.execute(
+        tx.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES('l0_parser_revision', ?1)",
             params![L0_PARSER_REVISION.to_string()],
         )
         .map_err(map_sql_err)?;
-        conn.execute(
+        tx.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES('l1_parser_revision', ?1)",
             params![L1_PARSER_REVISION.to_string()],
         )
         .map_err(map_sql_err)?;
-        conn.execute(
+        tx.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES('l2_parser_revision', ?1)",
             params![L2_PARSER_REVISION.to_string()],
         )
         .map_err(map_sql_err)?;
-        conn.execute(
+        tx.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES('created_at', ?1)",
             params![now],
         )
         .map_err(map_sql_err)?;
         {
-            let mut ins_type = conn
+            let mut ins_type = tx
                 .prepare("INSERT OR IGNORE INTO type_dict(name, class_id) VALUES(?1, ?2)")
                 .map_err(map_sql_err)?;
             for &(cid, name) in STANDARD_UNITY_CLASSES {
                 ins_type.execute(params![name, cid]).map_err(map_sql_err)?;
             }
         }
-        Ok(())
+        tx.commit().map_err(map_sql_err)?;
+        Ok(prev_l0_rev.map(|r| r != L0_PARSER_REVISION).unwrap_or(false))
     }
 
-    fn migrate_catalog_snapshot_columns(conn: &Connection) -> AssetResult<()> {
+    fn migrate_catalog_snapshot_columns(tx: &rusqlite::Transaction<'_>) -> AssetResult<()> {
         let mut cols = HashSet::new();
         {
-            let mut stmt = conn
+            let mut stmt = tx
                 .prepare("PRAGMA table_info(catalog_snapshot)")
                 .map_err(map_sql_err)?;
             let rows = stmt
@@ -309,7 +412,7 @@ impl AssetIndexDb {
             return Ok(());
         }
         if cols.contains("compressed_bytes") && !cols.contains("raw_blob") {
-            conn.execute_batch(
+            tx.execute_batch(
                 "ALTER TABLE catalog_snapshot RENAME TO catalog_snapshot_legacy;
                  CREATE TABLE catalog_snapshot (
                      version_id INTEGER PRIMARY KEY REFERENCES version(id) ON DELETE CASCADE,
@@ -326,7 +429,7 @@ impl AssetIndexDb {
             )
             .map_err(map_sql_err)?;
         } else if !cols.contains("raw_size") {
-            conn.execute(
+            tx.execute(
                 "ALTER TABLE catalog_snapshot ADD COLUMN raw_size INTEGER",
                 [],
             )
@@ -335,7 +438,28 @@ impl AssetIndexDb {
         Ok(())
     }
 
-    /// Load and decompress a stored `catalog_snapshot` blob written by either Rust or Python.
+    fn migrate_media_file_columns(tx: &rusqlite::Transaction<'_>) -> AssetResult<()> {
+        let mut cols = HashSet::new();
+        {
+            let mut stmt = tx
+                .prepare("PRAGMA table_info(media_file)")
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(map_sql_err)?;
+            for item in rows {
+                cols.insert(item.map_err(map_sql_err)?);
+            }
+        }
+        if !cols.is_empty() && !cols.contains("stream_awb_md5") {
+            tx.execute(
+                "ALTER TABLE media_file ADD COLUMN stream_awb_md5 TEXT",
+                [],
+            )
+            .map_err(map_sql_err)?;
+        }
+        Ok(())
+    }
     pub fn load_catalog_snapshot(&self, version_id: i64) -> AssetResult<Option<Vec<u8>>> {
         let row: Option<(String, Vec<u8>)> = self
             .conn
@@ -383,6 +507,23 @@ impl AssetIndexDb {
     }
 
     pub fn latest_version_id(&self) -> AssetResult<Option<i64>> {
+        self.latest_version_id_for_source(None)
+    }
+
+    pub fn latest_version_id_for_source(&self, source: Option<&str>) -> AssetResult<Option<i64>> {
+        if let Some(src) = source.map(str::trim).filter(|s| !s.is_empty()) {
+            let exact: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT MAX(id) FROM version WHERE source = ?1",
+                    params![src],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)?;
+            if exact.is_some() || !src.eq_ignore_ascii_case("global") {
+                return Ok(exact);
+            }
+        }
         self.conn
             .query_row("SELECT MAX(id) FROM version", [], |r| r.get(0))
             .map_err(map_sql_err)
@@ -594,11 +735,11 @@ impl AssetIndexDb {
             let mut ins_bundle = tx
                 .prepare(
                     "INSERT INTO bundle(identity, bundle_name, content_hash, size, crc, parser_revision, status, updated_at)
-                     VALUES(?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)",
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 )
                 .map_err(map_sql_err)?;
             let mut upd_bundle_status = tx
-                .prepare("UPDATE bundle SET status = ?1, updated_at = ?2 WHERE id = ?3")
+                .prepare("UPDATE bundle SET status = ?1, parser_revision = ?2, updated_at = ?3 WHERE id = ?4")
                 .map_err(map_sql_err)?;
             let mut ins_vb = tx
                 .prepare(
@@ -609,7 +750,9 @@ impl AssetIndexDb {
                         bundle_file = excluded.bundle_file,
                         internal_id = excluded.internal_id,
                         availability = CASE
-                            WHEN version_bundle.availability = 'load_failed' AND excluded.availability IN ('installed','cached','fetched')
+                            WHEN version_bundle.availability = 'load_failed'
+                                 AND excluded.availability IN ('installed','cached','fetched')
+                                 AND (SELECT status FROM bundle WHERE id = excluded.bundle_id) = 'failed'
                             THEN 'load_failed'
                             ELSE excluded.availability
                         END,
@@ -630,24 +773,41 @@ impl AssetIndexDb {
 
             for (bfile, rec) in &resolution.bundles {
                 let is_local = rec.availability.is_locally_readable();
-                let bid = if let Some((id, status, prev)) =
+                let is_sound_backed = is_sound_backed_relative_path(rec.relative_path.as_deref());
+                let (bid, bundle_failed) = if let Some((id, status, prev)) =
                     existing_bundles.get(&rec.identity[..]).cloned()
                 {
-                    if status == "indexed" && prev == L1_PARSER_REVISION {
+                    let mut failed = status == "failed";
+                    if is_sound_backed {
+                        if status != "indexed" || prev != L1_PARSER_REVISION {
+                            upd_bundle_status
+                                .execute(params!["indexed", L1_PARSER_REVISION, now, id])
+                                .map_err(map_sql_err)?;
+                        } else {
+                            reused_indexed_bundles += 1;
+                        }
+                        failed = false;
+                    } else if status == "indexed" && prev == L1_PARSER_REVISION {
                         reused_indexed_bundles += 1;
                     } else if status == "indexed" && prev != L1_PARSER_REVISION {
                         upd_bundle_status
-                            .execute(params!["stale", now, id])
+                            .execute(params!["stale", prev, now, id])
                             .map_err(map_sql_err)?;
                     } else if status == "unavailable" && is_local {
                         upd_bundle_status
-                            .execute(params!["pending", now, id])
+                            .execute(params!["pending", prev, now, id])
                             .map_err(map_sql_err)?;
                     }
-                    id
+                    (id, failed)
                 } else {
                     new_bundles += 1;
-                    let init_status = if is_local { "pending" } else { "unavailable" };
+                    let (init_status, init_rev) = if is_sound_backed {
+                        ("indexed", L1_PARSER_REVISION)
+                    } else if is_local {
+                        ("pending", 0)
+                    } else {
+                        ("unavailable", 0)
+                    };
                     ins_bundle
                         .execute(params![
                             &rec.identity[..],
@@ -655,16 +815,26 @@ impl AssetIndexDb {
                             rec.catalog_hash,
                             rec.catalog_size as i64,
                             rec.catalog_crc as i64,
+                            init_rev,
                             init_status,
                             now,
                         ])
                         .map_err(map_sql_err)?;
                     let id = tx.last_insert_rowid();
-                    existing_bundles.insert(rec.identity.to_vec(), (id, init_status.to_string(), 0));
-                    id
+                    existing_bundles.insert(
+                        rec.identity.to_vec(),
+                        (id, init_status.to_string(), init_rev),
+                    );
+                    (id, false)
                 };
                 bundle_ids.insert(bfile.clone(), bid);
 
+                // Preserve `load_failed` across versions when the bundle content is known failed
+                let eff_avail = if bundle_failed && is_local {
+                    Availability::LoadFailed
+                } else {
+                    rec.availability
+                };
                 let listed = rec.listed_local.map(|b| if b { 1i64 } else { 0i64 });
                 ins_vb
                     .execute(params![
@@ -673,7 +843,7 @@ impl AssetIndexDb {
                         rec.logical_name,
                         rec.bundle_file,
                         rec.internal_id,
-                        rec.availability.as_str(),
+                        eff_avail.as_str(),
                         listed,
                     ])
                     .map_err(map_sql_err)?;
@@ -709,7 +879,23 @@ impl AssetIndexDb {
             0
         };
 
-        let (addresses_count, dependencies_count) = if existing_ver.is_some() && existing_ver_addrs > 0 {
+        // Re-ingest L0 rows when `L0_PARSER_REVISION` changed, even if the version already existed
+        let need_l0_reingest = self.l0_revision_changed;
+        if need_l0_reingest && existing_ver_addrs > 0 {
+            tx.execute(
+                "DELETE FROM asset_address WHERE version_id = ?1",
+                params![version_id],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "DELETE FROM dependency WHERE version_id = ?1",
+                params![version_id],
+            )
+            .map_err(map_sql_err)?;
+        }
+
+        let (addresses_count, dependencies_count) =
+            if existing_ver.is_some() && existing_ver_addrs > 0 && !need_l0_reingest {
             let dep_cnt: i64 = tx
                 .query_row(
                     "SELECT COUNT(*) FROM dependency WHERE version_id = ?1",
@@ -836,12 +1022,20 @@ impl AssetIndexDb {
         };
 
         tx.commit().map_err(map_sql_err)?;
+        self.l0_revision_changed = false;
 
         let matched_sound_files = resolution
             .discrepancies
             .iter()
             .filter(|d| d.has_sound_file)
             .count();
+        let discrepancies_sample: Vec<RoutingDiscrepancy> = resolution
+            .discrepancies
+            .iter()
+            .filter(|d| !d.has_sound_file)
+            .take(50)
+            .cloned()
+            .collect();
 
         Ok(L0IngestSummary {
             version_id,
@@ -853,8 +1047,10 @@ impl AssetIndexDb {
             possibly_stale: selection.possibly_stale,
             routing_mode: resolution.routing_mode.clone(),
             local_assets_count: resolution.local_assets.files.len(),
+            local_assets_error: resolution.local_assets.error.clone(),
             discrepancy_count: resolution.discrepancies.len(),
             matched_sound_files,
+            discrepancies_sample,
             total_bundles: resolution.bundles.len(),
             new_bundles,
             reused_indexed_bundles,
@@ -937,6 +1133,15 @@ impl AssetIndexDb {
 
     /// Write L1 metadata from `hbr-unity-meta` for a single bundle atomically.
     pub fn store_l1_scan(&mut self, bundle_id: i64, scan: &BundleScanOutput) -> AssetResult<()> {
+        self.store_l1_scan_with_digest(bundle_id, scan, None)
+    }
+
+    pub fn store_l1_scan_with_digest(
+        &mut self,
+        bundle_id: i64,
+        scan: &BundleScanOutput,
+        verified_digest: Option<&[u8]>,
+    ) -> AssetResult<()> {
         self.ensure_writable()?;
         let now = utc_now_iso();
         let tx = self.conn.transaction().map_err(map_sql_err)?;
@@ -1036,6 +1241,34 @@ impl AssetIndexDb {
             params![L1_PARSER_REVISION, now, bundle_id],
         )
         .map_err(map_sql_err)?;
+        // Restore any previously `load_failed` version_bundle rows back to their physical availability on retry success
+        let restored_avail: Option<String> = tx
+            .query_row(
+                "SELECT CASE source WHEN 'install' THEN 'installed' WHEN 'cache' THEN 'cached' ELSE 'fetched' END
+                 FROM local_file
+                 WHERE bundle_id = ?1
+                 ORDER BY CASE source WHEN 'install' THEN 0 WHEN 'cache' THEN 1 ELSE 2 END
+                 LIMIT 1",
+                params![bundle_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        if let Some(av) = restored_avail {
+            tx.execute(
+                "UPDATE version_bundle SET availability = ?1
+                 WHERE bundle_id = ?2 AND availability = 'load_failed'",
+                params![av, bundle_id],
+            )
+            .map_err(map_sql_err)?;
+        }
+        if let Some(digest) = verified_digest {
+            tx.execute(
+                "UPDATE local_file SET verified_digest = ?1 WHERE bundle_id = ?2",
+                params![digest, bundle_id],
+            )
+            .map_err(map_sql_err)?;
+        }
         tx.execute(
             "DELETE FROM index_error WHERE bundle_id = ?1 AND stage IN ('L1', 'l1')",
             params![bundle_id],
@@ -1072,8 +1305,15 @@ impl AssetIndexDb {
             params![now, bundle_id],
         )
         .map_err(map_sql_err)?;
-        if mark_load_failed {
-            if let Some(vid) = version_id {
+        if let Some(vid) = version_id {
+            if error_code == "file_missing" {
+                tx.execute(
+                    "UPDATE version_bundle SET availability = 'missing'
+                     WHERE version_id = ?1 AND bundle_id = ?2",
+                    params![vid, bundle_id],
+                )
+                .map_err(map_sql_err)?;
+            } else if mark_load_failed {
                 tx.execute(
                     "UPDATE version_bundle SET availability = 'load_failed'
                      WHERE version_id = ?1 AND bundle_id = ?2",
@@ -1085,8 +1325,24 @@ impl AssetIndexDb {
         tx.commit().map_err(map_sql_err)?;
         Ok(())
     }
+}
 
-    /// Scan pending locally-available bundles in-process using `hbr-unity-meta` (zero Python).
+#[derive(Default)]
+pub struct L1ScanOptions<'a> {
+    pub version_id: Option<i64>,
+    pub only_bundle_files: Option<&'a [String]>,
+    pub priority_bundle_files: Option<&'a [String]>,
+    pub limit: Option<usize>,
+    pub workers: usize,
+    pub include_failed: bool,
+    pub verify_digests: bool,
+    pub cancel: Option<&'a AtomicBool>,
+    pub pause: Option<&'a dyn Fn() -> bool>,
+    pub on_progress: Option<&'a dyn Fn(&L1ScanProgress)>,
+}
+
+/// Scan pending locally-available bundles in-process using `hbr-unity-meta` (zero Python).
+impl AssetIndexDb {
     pub fn scan_l1_pending(
         &mut self,
         version_id: Option<i64>,
@@ -1106,8 +1362,10 @@ impl AssetIndexDb {
     }
 
     /// Scan pending locally-available bundles with pre/post `(size, mtime_ns)` verification,
-    /// bounded worker threads, pause/cancel boundaries, and optional `Unsupported` fallback
-    /// (e.g., persistent UnityPy worker per 02 §4, §6, §7).
+    /// Full-featured streaming L1 scan supporting priority bundles, completion-order SQLite writes,
+    /// progress callbacks, `verified_digest` on size anomalies, `include_failed` retry, and
+    /// mid-scan `version_changed` detection.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn scan_l1_pending_with_options(
         &mut self,
         version_id: Option<i64>,
@@ -1116,34 +1374,64 @@ impl AssetIndexDb {
         workers: usize,
         cancel: Option<&AtomicBool>,
         pause: Option<&dyn Fn() -> bool>,
+        fallback: Option<&mut dyn FnMut(&Path) -> AssetResult<BundleScanOutput>>,
+    ) -> AssetResult<L1ScanSummary> {
+        let opts = L1ScanOptions {
+            version_id,
+            only_bundle_files,
+            priority_bundle_files: None,
+            limit,
+            workers,
+            include_failed: false,
+            verify_digests: false,
+            cancel,
+            pause,
+            on_progress: None,
+        };
+        self.scan_l1_pending_advanced(&opts, fallback)
+    }
+
+    /// Full-featured streaming L1 scan supporting priority bundles, completion-order SQLite writes,
+    /// progress callbacks, `verified_digest` on size anomalies, `include_failed` retry, and
+    /// mid-scan `version_changed` detection.
+    #[allow(clippy::type_complexity)]
+    pub fn scan_l1_pending_advanced(
+        &mut self,
+        opts: &L1ScanOptions<'_>,
         mut fallback: Option<&mut dyn FnMut(&Path) -> AssetResult<BundleScanOutput>>,
     ) -> AssetResult<L1ScanSummary> {
         self.ensure_writable()?;
-        let vid = match version_id {
+        let initial_latest_vid = self.latest_version_id()?;
+        let vid = match opts.version_id {
             Some(v) => v,
-            None => self
-                .latest_version_id()?
+            None => initial_latest_vid
                 .ok_or_else(|| AssetError::index_incomplete("no catalog version ingested yet"))?,
         };
 
-        let mut candidates: Vec<(i64, String, String)> = Vec::new();
+        // Candidate tuple: (bundle_id, bundle_file, abs_path, catalog_size)
+        let mut candidates: Vec<(i64, String, String, u64)> = Vec::new();
         {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT vb.bundle_id, vb.bundle_file,
-                            (SELECT lf.abs_path FROM local_file lf
-                             WHERE lf.bundle_id = vb.bundle_id
-                             ORDER BY CASE lf.source WHEN 'install' THEN 0 WHEN 'cache' THEN 1 ELSE 2 END
-                             LIMIT 1) AS abs_path,
-                            b.status, b.parser_revision
-                     FROM version_bundle vb
-                     JOIN bundle b ON b.id = vb.bundle_id
-                     WHERE vb.version_id = ?1
-                       AND vb.availability IN ('installed', 'cached', 'fetched')
-                     ORDER BY vb.bundle_id ASC",
-                )
-                .map_err(map_sql_err)?;
+            let avail_clause = if opts.include_failed {
+                "vb.availability IN ('installed', 'cached', 'fetched', 'load_failed')"
+            } else {
+                "vb.availability IN ('installed', 'cached', 'fetched')"
+            };
+            let sql = format!(
+                "SELECT vb.bundle_id, vb.bundle_file,
+                        (SELECT lf.abs_path FROM local_file lf
+                         WHERE lf.bundle_id = vb.bundle_id
+                           AND lf.relative_path NOT LIKE 'Sound/%'
+                           AND lf.relative_path NOT LIKE 'persistent/Sound/%'
+                         ORDER BY CASE lf.source WHEN 'install' THEN 0 WHEN 'cache' THEN 1 ELSE 2 END
+                         LIMIT 1) AS abs_path,
+                        b.status, b.parser_revision, b.size
+                 FROM version_bundle vb
+                 JOIN bundle b ON b.id = vb.bundle_id
+                 WHERE vb.version_id = ?1
+                   AND {avail_clause}
+                 ORDER BY vb.bundle_id ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql).map_err(map_sql_err)?;
             let rows = stmt
                 .query_map(params![vid], |r| {
                     Ok((
@@ -1152,15 +1440,17 @@ impl AssetIndexDb {
                         r.get::<_, Option<String>>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
                     ))
                 })
                 .map_err(map_sql_err)?;
 
-            let filter_set: Option<HashSet<&str>> =
-                only_bundle_files.map(|list| list.iter().map(String::as_str).collect());
+            let filter_set: Option<HashSet<&str>> = opts
+                .only_bundle_files
+                .map(|list| list.iter().map(String::as_str).collect());
 
             for row in rows {
-                let (bid, bfile, abs_path, status, rev) = row.map_err(map_sql_err)?;
+                let (bid, bfile, abs_path, status, rev, cat_sz) = row.map_err(map_sql_err)?;
                 if let Some(fset) = &filter_set {
                     if !fset.contains(bfile.as_str()) {
                         continue;
@@ -1169,199 +1459,328 @@ impl AssetIndexDb {
                 if status == "indexed" && rev == L1_PARSER_REVISION {
                     continue;
                 }
-                if let Some(p) = abs_path {
-                    candidates.push((bid, bfile, p));
+                if !opts.include_failed && status == "failed" {
+                    continue;
                 }
+                if let Some(p) = abs_path {
+                    candidates.push((bid, bfile, p, cat_sz.max(0) as u64));
+                }
+            }
+        }
+
+        // Prioritize user-selected/requested bundles first (02 §7)
+        if let Some(prio_list) = opts.priority_bundle_files {
+            if !prio_list.is_empty() {
+                let prio_set: HashSet<&str> = prio_list.iter().map(String::as_str).collect();
+                candidates.sort_by_key(|(bid, bfile, _, _)| {
+                    if prio_set.contains(bfile.as_str()) {
+                        (0u8, *bid)
+                    } else {
+                        (1u8, *bid)
+                    }
+                });
             }
         }
 
         let mut summary = L1ScanSummary::default();
         let total_candidates = candidates.len();
-        let take_n = limit.unwrap_or(total_candidates).min(total_candidates);
+        let take_n = opts.limit.unwrap_or(total_candidates).min(total_candidates);
         candidates.truncate(take_n);
+        let planned_total = Some(candidates.len() as u64);
 
-        let n_workers = workers.clamp(1, 16);
-        let chunk_size = (n_workers * 8).max(8);
+        let n_workers = opts.workers.clamp(1, 16);
+        let verify_digests = opts.verify_digests;
+        let mut work_res: AssetResult<()> = Ok(());
 
-        for chunk in candidates.chunks(chunk_size) {
-            if let Some(flag) = cancel {
+        // Stream results in completion order to the sole SQLite writer on the main thread
+        let run_stream: AssetResult<()> = (|| {
+            if candidates.is_empty() {
+                return Ok(());
+            }
+            if let Some(flag) = opts.cancel {
                 if flag.load(Ordering::Relaxed) {
                     summary.cancelled = true;
-                    break;
+                    return Ok(());
                 }
             }
-            if let Some(should_pause) = pause {
+            if let Some(should_pause) = opts.pause {
                 if should_pause() {
                     summary.paused = true;
-                    break;
+                    return Ok(());
                 }
             }
 
-            {
-                let tx = self.conn.transaction().map_err(map_sql_err)?;
-                {
-                    let mut st = tx
-                        .prepare("UPDATE bundle SET status = 'indexing' WHERE id = ?1")
-                        .map_err(map_sql_err)?;
-                    for (bid, _, _) in chunk {
-                        let _ = st.execute(params![bid]);
+            // Bounded streaming window so we never hold all candidates in 'indexing' state at once
+            let window = (n_workers * 8).max(8);
+            for chunk in candidates.chunks(window) {
+                if let Some(flag) = opts.cancel {
+                    if flag.load(Ordering::Relaxed) {
+                        summary.cancelled = true;
+                        break;
                     }
                 }
-                tx.commit().map_err(map_sql_err)?;
-            }
-
-            let raw_results: Vec<(
-                i64,
-                String,
-                Option<(u64, i128)>,
-                Option<std::result::Result<BundleScanOutput, hbr_unity_meta::error::MetaError>>,
-                Option<(u64, i128)>,
-            )> = if n_workers <= 1 || chunk.len() <= 1 {
-                chunk
-                    .iter()
-                    .map(|(bid, _, abs_path)| {
-                        let p = Path::new(abs_path);
-                        let before = file_stamp(p);
-                        if before.is_none() {
-                            return (*bid, abs_path.clone(), None, None, None);
+                if let Some(should_pause) = opts.pause {
+                    if should_pause() {
+                        summary.paused = true;
+                        break;
+                    }
+                }
+                if opts.version_id.is_none() {
+                    if let Ok(cur_latest) = self.latest_version_id() {
+                        if cur_latest != initial_latest_vid {
+                            summary.version_changed = true;
+                            return Err(AssetError::version_changed(
+                                "catalog version changed during L1 scan; requeue required",
+                            ));
                         }
-                        let res = scan_bundle(p);
-                        let after = file_stamp(p);
-                        (*bid, abs_path.clone(), before, Some(res), after)
-                    })
-                    .collect()
-            } else {
+                    }
+                }
+
+                {
+                    let tx = self.conn.transaction().map_err(map_sql_err)?;
+                    {
+                        let mut st = tx
+                            .prepare("UPDATE bundle SET status = 'indexing' WHERE id = ?1")
+                            .map_err(map_sql_err)?;
+                        for (bid, _, _, _) in chunk {
+                            let _ = st.execute(params![bid]);
+                        }
+                    }
+                    tx.commit().map_err(map_sql_err)?;
+                }
+
+                // Process items in completion order via bounded sync_channel
                 let next_idx = std::sync::atomic::AtomicUsize::new(0);
-                let slots: Vec<Mutex<Option<(
-                    i64,
-                    String,
-                    Option<(u64, i128)>,
-                    Option<std::result::Result<BundleScanOutput, hbr_unity_meta::error::MetaError>>,
-                    Option<(u64, i128)>,
-                )>>> = (0..chunk.len()).map(|_| Mutex::new(None)).collect();
+                let stop_flag = AtomicBool::new(false);
+                let (tx_res, rx_res) = mpsc::sync_channel::<RawL1WorkItem>((n_workers * 2).max(4));
+                let worker_count = n_workers.min(chunk.len());
+
+                let mut inner_err: Option<AssetError> = None;
                 std::thread::scope(|s| {
-                    for _ in 0..n_workers.min(chunk.len()) {
-                        s.spawn(|| loop {
-                            if let Some(flag) = cancel {
+                    for _ in 0..worker_count {
+                        let tx_w = tx_res.clone();
+                        let next_ref = &next_idx;
+                        let stop_ref = &stop_flag;
+                        let cancel_ref = opts.cancel;
+                        s.spawn(move || loop {
+                            if stop_ref.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if let Some(flag) = cancel_ref {
                                 if flag.load(Ordering::Relaxed) {
+                                    stop_ref.store(true, Ordering::Relaxed);
                                     break;
                                 }
                             }
-                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
                             if idx >= chunk.len() {
                                 break;
                             }
-                            let (bid, _, abs_path) = &chunk[idx];
+                            let (bid, _, abs_path, cat_sz) = &chunk[idx];
                             let p = Path::new(abs_path);
                             let before = file_stamp(p);
-                            let item = if before.is_none() {
-                                (*bid, abs_path.clone(), None, None, None)
+                            let item: RawL1WorkItem = if before.is_none() {
+                                (*bid, abs_path.clone(), *cat_sz, None, None, None, None)
                             } else {
                                 let res = scan_bundle(p);
                                 let after = file_stamp(p);
-                                (*bid, abs_path.clone(), before, Some(res), after)
+                                let digest = if res.is_ok()
+                                    && after == before
+                                    && (verify_digests
+                                        || (*cat_sz > 0
+                                            && before.map(|(sz, _)| sz != *cat_sz).unwrap_or(false)))
+                                {
+                                    sha256_file_bytes(p).ok()
+                                } else {
+                                    None
+                                };
+                                (*bid, abs_path.clone(), *cat_sz, before, Some(res), after, digest)
                             };
-                            if let Ok(mut g) = slots[idx].lock() {
-                                *g = Some(item);
+                            if tx_w.send(item).is_err() {
+                                break;
                             }
                         });
                     }
-                });
-                slots
-                    .into_iter()
-                    .filter_map(|m| m.into_inner().ok().flatten())
-                    .collect()
-            };
+                    drop(tx_res);
 
-            for (bid, abs_path, before, res_opt, after) in raw_results {
-                let Some(before_stamp) = before else {
-                    summary.failed += 1;
-                    self.record_l1_error(
-                        bid,
-                        Some(vid),
-                        "file_missing",
-                        &format!("bundle file not found: {abs_path}"),
-                        false,
-                    )?;
-                    continue;
-                };
-                if after != Some(before_stamp) {
-                    // Concurrent modification during read (02 §4): mark stale for clean retry.
-                    let _ = self.conn.execute(
-                        "UPDATE bundle SET status = 'stale', updated_at = ?1 WHERE id = ?2",
-                        params![utc_now_iso(), bid],
-                    );
-                    summary.skipped_mutated += 1;
-                    continue;
-                }
-                let Some(res) = res_opt else {
-                    continue;
-                };
-                match res {
-                    Ok(out) => {
-                        self.store_l1_scan(bid, &out)?;
-                        summary.scanned += 1;
-                    }
-                    Err(err) => {
-                        let is_unsupported = matches!(
-                            err,
-                            hbr_unity_meta::error::MetaError::Unsupported { .. }
-                        );
-                        if is_unsupported {
-                            if let Some(fb) = fallback.as_deref_mut() {
-                                let p = Path::new(&abs_path);
-                                let fb_before = file_stamp(p);
-                                let fb_res = fb(p);
-                                let fb_after = file_stamp(p);
-                                if fb_before.is_some() && fb_after != fb_before {
-                                    let _ = self.conn.execute(
-                                        "UPDATE bundle SET status = 'stale', updated_at = ?1 WHERE id = ?2",
-                                        params![utc_now_iso(), bid],
-                                    );
-                                    summary.skipped_mutated += 1;
-                                    continue;
-                                }
-                                match fb_res {
-                                    Ok(fb_out) => {
-                                        self.store_l1_scan(bid, &fb_out)?;
+                    // Main thread receives items immediately as workers finish and writes to SQLite
+                    for (bid, abs_path, cat_sz, before, res_opt, after, digest) in rx_res {
+                        if let Some(flag) = opts.cancel {
+                            if flag.load(Ordering::Relaxed) {
+                                summary.cancelled = true;
+                                stop_flag.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        if let Some(should_pause) = opts.pause {
+                            if should_pause() {
+                                summary.paused = true;
+                                stop_flag.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        let Some(before_stamp) = before else {
+                            summary.failed += 1;
+                            if let Err(e) = self.record_l1_error(
+                                bid,
+                                Some(vid),
+                                "file_missing",
+                                &format!("bundle file not found: {abs_path}"),
+                                false,
+                            ) {
+                                inner_err = Some(e);
+                                stop_flag.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            continue;
+                        };
+                        summary.bytes_read = summary.bytes_read.saturating_add(before_stamp.0);
+                        if after != Some(before_stamp) {
+                            let _ = self.conn.execute(
+                                "UPDATE bundle SET status = 'stale', updated_at = ?1 WHERE id = ?2",
+                                params![utc_now_iso(), bid],
+                            );
+                            summary.skipped_mutated += 1;
+                            continue;
+                        }
+                        let Some(res) = res_opt else {
+                            continue;
+                        };
+                        let step_res: AssetResult<()> = match res {
+                            Ok(out) => {
+                                self.store_l1_scan_with_digest(bid, &out, digest.as_deref()).map(
+                                    |()| {
                                         summary.scanned += 1;
-                                        summary.fallback_scanned += 1;
-                                        continue;
-                                    }
-                                    Err(fb_err) => {
+                                    },
+                                )
+                            }
+                            Err(err) => {
+                                let is_unsupported = matches!(
+                                    err,
+                                    hbr_unity_meta::error::MetaError::Unsupported { .. }
+                                );
+                                if is_unsupported {
+                                    if let Some(fb) = fallback.as_deref_mut() {
+                                        let p = Path::new(&abs_path);
+                                        let fb_before = file_stamp(p);
+                                        let Some(fb_b) = fb_before else {
+                                            summary.failed += 1;
+                                            if let Err(e) = self.record_l1_error(
+                                                bid,
+                                                Some(vid),
+                                                "file_missing",
+                                                &format!("bundle vanished before fallback: {abs_path}"),
+                                                false,
+                                            ) {
+                                                inner_err = Some(e);
+                                                stop_flag.store(true, Ordering::Relaxed);
+                                                break;
+                                            }
+                                            continue;
+                                        };
+                                        let fb_res = fb(p);
+                                        let fb_after = file_stamp(p);
+                                        if fb_after != Some(fb_b) {
+                                            let _ = self.conn.execute(
+                                                "UPDATE bundle SET status = 'stale', updated_at = ?1 WHERE id = ?2",
+                                                params![utc_now_iso(), bid],
+                                            );
+                                            summary.skipped_mutated += 1;
+                                            continue;
+                                        }
+                                        match fb_res {
+                                            Ok(fb_out) => {
+                                                let fb_digest = if verify_digests
+                                                    || (cat_sz > 0 && fb_b.0 != cat_sz)
+                                                {
+                                                    sha256_file_bytes(p).ok()
+                                                } else {
+                                                    None
+                                                };
+                                                self.store_l1_scan_with_digest(
+                                                    bid,
+                                                    &fb_out,
+                                                    fb_digest.as_deref(),
+                                                )
+                                                .map(|()| {
+                                                    summary.scanned += 1;
+                                                    summary.fallback_scanned += 1;
+                                                })
+                                            }
+                                            Err(fb_err) => {
+                                                summary.failed += 1;
+                                                summary.unsupported += 1;
+                                                self.record_l1_error(
+                                                    bid,
+                                                    Some(vid),
+                                                    err.code(),
+                                                    &format!("{err}; fallback failed: {fb_err}"),
+                                                    true,
+                                                )
+                                            }
+                                        }
+                                    } else {
                                         summary.unsupported += 1;
                                         self.record_l1_error(
                                             bid,
                                             Some(vid),
                                             err.code(),
-                                            &format!("{err}; fallback failed: {fb_err}"),
+                                            &err.to_string(),
                                             false,
-                                        )?;
-                                        continue;
+                                        )
                                     }
+                                } else {
+                                    summary.failed += 1;
+                                    self.record_l1_error(
+                                        bid,
+                                        Some(vid),
+                                        err.code(),
+                                        &err.to_string(),
+                                        true,
+                                    )
                                 }
                             }
-                            summary.unsupported += 1;
-                        } else {
-                            summary.failed += 1;
+                        };
+                        if let Err(e) = step_res {
+                            inner_err = Some(e);
+                            stop_flag.store(true, Ordering::Relaxed);
+                            break;
                         }
-                        self.record_l1_error(
-                            bid,
-                            Some(vid),
-                            err.code(),
-                            &err.to_string(),
-                            !is_unsupported,
-                        )?;
+                        if let Some(cb) = opts.on_progress {
+                            cb(&L1ScanProgress {
+                                scanned: summary.scanned as u64,
+                                total: planned_total,
+                                failed: summary.failed as u64,
+                                bytes_read: summary.bytes_read,
+                            });
+                        }
+                    }
+                });
+
+                if let Some(e) = inner_err {
+                    return Err(e);
+                }
+                if let Some(flag) = opts.cancel {
+                    if flag.load(Ordering::Relaxed) {
+                        summary.cancelled = true;
+                        break;
                     }
                 }
+                if summary.paused {
+                    break;
+                }
             }
-        }
+            Ok(())
+        })();
 
-        // Reset any bundle left in 'indexing' (e.g. if cancelled mid-chunk) back to 'pending'
+        // Always reset any bundle left in 'indexing' back to 'pending' even on error/cancel
         let _ = self.conn.execute(
             "UPDATE bundle SET status = 'pending' WHERE status = 'indexing'",
             [],
         );
+
+        if let Err(e) = run_stream {
+            work_res = Err(e);
+        }
+        work_res?;
 
         let remaining: i64 = self
             .conn
@@ -1370,8 +1789,8 @@ impl AssetIndexDb {
                  JOIN bundle b ON b.id = vb.bundle_id
                  WHERE vb.version_id = ?1
                    AND vb.availability IN ('installed', 'cached', 'fetched')
-                   AND NOT (b.status = 'indexed' AND b.parser_revision = ?2)",
-                params![vid, L1_PARSER_REVISION],
+                   AND b.status IN ('pending', 'stale')",
+                params![vid],
                 |r| r.get(0),
             )
             .map_err(map_sql_err)?;
@@ -1380,9 +1799,17 @@ impl AssetIndexDb {
     }
 
     pub fn coverage(&self, version_id: Option<i64>) -> AssetResult<IndexCoverage> {
+        self.coverage_for_source(version_id, None)
+    }
+
+    pub fn coverage_for_source(
+        &self,
+        version_id: Option<i64>,
+        source: Option<&str>,
+    ) -> AssetResult<IndexCoverage> {
         let vid = match version_id {
             Some(v) => Some(v),
-            None => self.latest_version_id()?,
+            None => self.latest_version_id_for_source(source)?,
         };
         let media_indexed: i64 = self
             .conn
@@ -1421,8 +1848,10 @@ impl AssetIndexDb {
             .query_row(
                 "SELECT COUNT(*) FROM version_bundle vb
                  JOIN bundle b ON b.id = vb.bundle_id
-                 WHERE vb.version_id = ?1 AND b.status = 'indexed'",
-                params![v],
+                 WHERE vb.version_id = ?1
+                   AND b.status = 'indexed'
+                   AND b.parser_revision = ?2",
+                params![v, L1_PARSER_REVISION],
                 |r| r.get(0),
             )
             .map_err(map_sql_err)?;
@@ -1440,7 +1869,7 @@ impl AssetIndexDb {
     /// Unified keyset-paginated query across addresses, bundles, objects, and Sound/ media.
     pub fn query(&self, q: &AssetQuery) -> AssetResult<AssetPage> {
         let limit = q.limit.clamp(1, 500);
-        let cov = self.coverage(q.version_id)?;
+        let cov = self.coverage_for_source(q.version_id, q.source.as_deref())?;
 
         match q.kind {
             QueryKind::Addresses => self.query_addresses(q, limit, cov),
@@ -1540,9 +1969,18 @@ impl AssetIndexDb {
             p_idx += 1;
         }
         if let Some(lang) = &q.language {
-            sql.push_str(&format!(" AND LOWER(aa.key) LIKE ?{p_idx} ESCAPE '\\'"));
-            binds.push(format!("%{}%", escape_like(&lang.to_lowercase())).into());
-            p_idx += 1;
+            let l = escape_like(&lang.to_lowercase());
+            sql.push_str(&format!(
+                " AND (LOWER(aa.key) LIKE ?{p_idx} ESCAPE '\\' OR LOWER(aa.key) LIKE ?{} ESCAPE '\\' OR LOWER(aa.key) LIKE ?{} ESCAPE '\\' OR LOWER(aa.key) LIKE ?{} ESCAPE '\\')",
+                p_idx + 1,
+                p_idx + 2,
+                p_idx + 3
+            ));
+            binds.push(format!("%/{l}/%").into());
+            binds.push(format!("%_{l}.%").into());
+            binds.push(format!("%_{l}_%").into());
+            binds.push(format!("{l}/%").into());
+            p_idx += 4;
         }
         if let Some(tn) = &q.asset_type {
             sql.push_str(&format!(" AND LOWER(COALESCE(td.name,'')) LIKE ?{p_idx} ESCAPE '\\'"));
@@ -1632,21 +2070,58 @@ impl AssetIndexDb {
                 coverage: cov,
             });
         };
-        let after_bid = q
-            .cursor
-            .as_deref()
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0);
 
         let mut sql = String::from(
             "SELECT vb.bundle_id, vb.bundle_file, vb.logical_name, vb.internal_id,
                     vb.availability, b.status, b.size, b.crc, b.content_hash
              FROM version_bundle vb
              JOIN bundle b ON b.id = vb.bundle_id
-             WHERE vb.version_id = ?1 AND vb.bundle_id > ?2",
+             WHERE vb.version_id = ?1",
         );
-        let mut binds: Vec<rusqlite::types::Value> = vec![vid.into(), after_bid.into()];
-        let mut p_idx = 3usize;
+        let mut binds: Vec<rusqlite::types::Value> = vec![vid.into()];
+        let mut p_idx = 2usize;
+
+        if let Some(raw_cursor) = q.cursor.as_deref().filter(|s| !s.is_empty()) {
+            match q.sort {
+                SortOrder::IdAsc => {
+                    let after_bid = raw_cursor.parse::<i64>().unwrap_or(0);
+                    sql.push_str(&format!(" AND vb.bundle_id > ?{p_idx}"));
+                    binds.push(after_bid.into());
+                    p_idx += 1;
+                }
+                SortOrder::KeyAsc | SortOrder::KeyDesc => {
+                    let parsed_pair: Option<(i64, String)> =
+                        if let Some(rest) = raw_cursor.strip_prefix("k:") {
+                            rest.split_once(':').and_then(|(id_s, k_s)| {
+                                id_s.parse::<i64>().ok().map(|id| (id, k_s.to_string()))
+                            })
+                        } else if let Ok(id_only) = raw_cursor.parse::<i64>() {
+                            self.conn
+                                .query_row(
+                                    "SELECT bundle_file FROM version_bundle WHERE version_id = ?1 AND bundle_id = ?2",
+                                    params![vid, id_only],
+                                    |r| r.get::<_, String>(0),
+                                )
+                                .optional()
+                                .map_err(map_sql_err)?
+                                .map(|k| (id_only, k))
+                        } else {
+                            None
+                        };
+                    if let Some((after_id, after_key)) = parsed_pair {
+                        let cmp_op = if q.sort == SortOrder::KeyAsc { ">" } else { "<" };
+                        let k_idx = p_idx;
+                        let id_idx = p_idx + 1;
+                        sql.push_str(&format!(
+                            " AND (vb.bundle_file {cmp_op} ?{k_idx} OR (vb.bundle_file = ?{k_idx} AND vb.bundle_id > ?{id_idx}))"
+                        ));
+                        binds.push(after_key.into());
+                        binds.push(after_id.into());
+                        p_idx += 2;
+                    }
+                }
+            }
+        }
 
         if let Some(avail) = q.availability {
             sql.push_str(&format!(" AND vb.availability = ?{p_idx}"));
@@ -1656,6 +2131,13 @@ impl AssetIndexDb {
         if let Some(st) = &q.status {
             sql.push_str(&format!(" AND b.status = ?{p_idx}"));
             binds.push(st.clone().into());
+            p_idx += 1;
+        }
+        if let Some(prefix) = &q.prefix {
+            sql.push_str(&format!(
+                " AND (vb.bundle_file LIKE ?{p_idx} ESCAPE '\\' OR vb.logical_name LIKE ?{p_idx} ESCAPE '\\')"
+            ));
+            binds.push(format!("{}%", escape_like(prefix)).into());
             p_idx += 1;
         }
         if let Some(glob) = &q.glob {
@@ -1672,7 +2154,12 @@ impl AssetIndexDb {
             binds.push(format!("%{}%", escape_like(&text.to_lowercase())).into());
             p_idx += 1;
         }
-        sql.push_str(&format!(" ORDER BY vb.bundle_id ASC LIMIT ?{p_idx}"));
+        let order = match q.sort {
+            SortOrder::IdAsc => "vb.bundle_id ASC",
+            SortOrder::KeyAsc => "vb.bundle_file ASC, vb.bundle_id ASC",
+            SortOrder::KeyDesc => "vb.bundle_file DESC, vb.bundle_id ASC",
+        };
+        sql.push_str(&format!(" ORDER BY {order} LIMIT ?{p_idx}"));
         binds.push(((limit + 1) as i64).into());
 
         let mut stmt = self.conn.prepare(&sql).map_err(map_sql_err)?;
@@ -1731,50 +2218,180 @@ impl AssetIndexDb {
         })
     }
 
+    fn resolve_class_id_filter(&self, asset_type: &str) -> AssetResult<Option<i32>> {
+        if let Ok(parsed) = asset_type.trim().parse::<i32>() {
+            return Ok(Some(parsed));
+        }
+        let short = asset_type
+            .rsplit(['.', ';', ' '])
+            .next()
+            .unwrap_or(asset_type)
+            .trim();
+        if let Some(cid) = class_name_to_id(short) {
+            return Ok(Some(cid));
+        }
+        let row: Option<Option<i32>> = self
+            .conn
+            .query_row(
+                "SELECT class_id FROM type_dict
+                 WHERE class_id IS NOT NULL
+                   AND (LOWER(name) = LOWER(?1) OR LOWER(name) = LOWER(?2) OR LOWER(name) LIKE '%.' || LOWER(?2))
+                 LIMIT 1",
+                params![asset_type.trim(), short],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        Ok(row.flatten())
+    }
+
+    fn class_name_map(&self) -> AssetResult<HashMap<i32, String>> {
+        let mut map = HashMap::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT class_id, name FROM type_dict WHERE class_id IS NOT NULL")
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i32>(0)?, r.get::<_, String>(1)?)))
+            .map_err(map_sql_err)?;
+        for item in rows {
+            let (cid, name) = item.map_err(map_sql_err)?;
+            map.entry(cid).or_insert(name);
+        }
+        Ok(map)
+    }
+
+    fn format_class_name(cid: i32, dict: &HashMap<i32, String>) -> String {
+        if let Some(name) = dict.get(&cid) {
+            return name.clone();
+        }
+        let std_name = class_id_to_name(cid);
+        if std_name != "Unknown" {
+            std_name.to_string()
+        } else {
+            format!("ClassID_{cid}")
+        }
+    }
+
     fn query_objects(
         &self,
         q: &AssetQuery,
         limit: usize,
         cov: IndexCoverage,
     ) -> AssetResult<AssetPage> {
-        let (after_fid, after_pid) = match &q.cursor {
-            Some(c) => {
-                if let Some((a, b)) = c.split_once(':') {
-                    (
-                        a.parse::<i64>().unwrap_or(0),
-                        Some(b.parse::<i64>().unwrap_or(i64::MIN)),
-                    )
-                } else {
-                    (c.parse::<i64>().unwrap_or(0), None)
+        let filter_cid = if let Some(tn) = &q.asset_type {
+            match self.resolve_class_id_filter(tn)? {
+                Some(cid) => Some(cid),
+                None => {
+                    // Unknown asset_type MUST return empty page, never silently drop the filter!
+                    return Ok(AssetPage {
+                        kind: QueryKind::Objects,
+                        items: Vec::new(),
+                        next_cursor: None,
+                        total: Some(0),
+                        limit,
+                        coverage: cov,
+                    });
                 }
             }
-            None => (0, None),
+        } else {
+            None
         };
 
-        let mut sql = String::from(
+        let class_dict = self.class_name_map()?;
+        // Resolve container_path for both same-SF (target_file_ref=0) and cross-SF (target_file_ref>0)
+        let key_expr = "COALESCE((SELECT cm.container_path FROM container_mapping cm
+                                  WHERE cm.target_path_id = o.path_id
+                                    AND ((cm.file_id = o.file_id AND cm.target_file_ref = 0)
+                                         OR (cm.target_file_ref > 0 AND EXISTS (
+                                             SELECT 1 FROM external_ref er
+                                             WHERE er.file_id = cm.file_id
+                                               AND er.ref_index = cm.target_file_ref
+                                               AND LOWER(COALESCE(er.cab, '')) = LOWER(sf.internal_name)
+                                         )))
+                                  LIMIT 1), sf.internal_name || '#' || o.path_id)";
+
+        let mut sql = format!(
             "SELECT o.file_id, o.path_id, o.class_id, o.byte_size, sf.bundle_id, sf.internal_name,
-                    (SELECT cm.container_path FROM container_mapping cm
-                     WHERE cm.file_id = o.file_id AND cm.target_file_ref = 0 AND cm.target_path_id = o.path_id
-                     LIMIT 1) AS container_path
+                    {key_expr} AS obj_key
              FROM object o
              JOIN serialized_file sf ON sf.id = o.file_id
-             WHERE 1=1",
+             WHERE 1=1"
         );
         let mut binds: Vec<rusqlite::types::Value> = Vec::new();
         let mut p_idx = 1usize;
 
-        if let Some(pid) = after_pid {
+        if let Some(vid) = q.version_id {
             sql.push_str(&format!(
-                " AND (o.file_id > ?{p_idx} OR (o.file_id = ?{p_idx} AND o.path_id > ?{}))",
-                p_idx + 1
+                " AND EXISTS (SELECT 1 FROM version_bundle vb WHERE vb.version_id = ?{p_idx} AND vb.bundle_id = sf.bundle_id)"
             ));
-            binds.push(after_fid.into());
-            binds.push(pid.into());
-            p_idx += 2;
-        } else if after_fid > 0 {
-            sql.push_str(&format!(" AND o.file_id > ?{p_idx}"));
-            binds.push(after_fid.into());
+            binds.push(vid.into());
             p_idx += 1;
+        }
+        if let Some(avail) = q.availability {
+            if let Some(vid) = cov.version_id {
+                sql.push_str(&format!(
+                    " AND EXISTS (SELECT 1 FROM version_bundle vb WHERE vb.version_id = ?{p_idx} AND vb.bundle_id = sf.bundle_id AND vb.availability = ?{})",
+                    p_idx + 1
+                ));
+                binds.push(vid.into());
+                binds.push(avail.as_str().to_string().into());
+                p_idx += 2;
+            }
+        }
+        if let Some(st) = &q.status {
+            sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM bundle b WHERE b.id = sf.bundle_id AND b.status = ?{p_idx})"
+            ));
+            binds.push(st.clone().into());
+            p_idx += 1;
+        }
+
+        if let Some(raw_cursor) = q.cursor.as_deref().filter(|s| !s.is_empty()) {
+            match q.sort {
+                SortOrder::IdAsc => {
+                    if let Some((a, b)) = raw_cursor.split_once(':') {
+                        let after_fid = a.parse::<i64>().unwrap_or(0);
+                        let after_pid = b.parse::<i64>().unwrap_or(i64::MIN);
+                        sql.push_str(&format!(
+                            " AND (o.file_id > ?{p_idx} OR (o.file_id = ?{p_idx} AND o.path_id > ?{}))",
+                            p_idx + 1
+                        ));
+                        binds.push(after_fid.into());
+                        binds.push(after_pid.into());
+                        p_idx += 2;
+                    } else if let Ok(after_fid) = raw_cursor.parse::<i64>() {
+                        sql.push_str(&format!(" AND o.file_id > ?{p_idx}"));
+                        binds.push(after_fid.into());
+                        p_idx += 1;
+                    }
+                }
+                SortOrder::KeyAsc | SortOrder::KeyDesc => {
+                    // Format: `k:<fid>:<pid>:<key>`
+                    if let Some(rest) = raw_cursor.strip_prefix("k:") {
+                        let mut parts = rest.splitn(3, ':');
+                        if let (Some(fid_s), Some(pid_s), Some(k_s)) =
+                            (parts.next(), parts.next(), parts.next())
+                        {
+                            if let (Ok(after_fid), Ok(after_pid)) =
+                                (fid_s.parse::<i64>(), pid_s.parse::<i64>())
+                            {
+                                let cmp_op = if q.sort == SortOrder::KeyAsc { ">" } else { "<" };
+                                let k_idx = p_idx;
+                                let f_idx = p_idx + 1;
+                                let pid_idx = p_idx + 2;
+                                sql.push_str(&format!(
+                                    " AND (({key_expr}) {cmp_op} ?{k_idx} OR (({key_expr}) = ?{k_idx} AND (o.file_id > ?{f_idx} OR (o.file_id = ?{f_idx} AND o.path_id > ?{pid_idx}))))"
+                                ));
+                                binds.push(k_s.to_string().into());
+                                binds.push(after_fid.into());
+                                binds.push(after_pid.into());
+                                p_idx += 3;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if let Some(bid) = q.bundle_id {
@@ -1782,24 +2399,33 @@ impl AssetIndexDb {
             binds.push(bid.into());
             p_idx += 1;
         }
-        if let Some(tn) = &q.asset_type {
-            if let Some(cid) = class_name_to_id(tn) {
-                sql.push_str(&format!(" AND o.class_id = ?{p_idx}"));
-                binds.push(cid.into());
-                p_idx += 1;
-            }
+        if let Some(cid) = filter_cid {
+            sql.push_str(&format!(" AND o.class_id = ?{p_idx}"));
+            binds.push(cid.into());
+            p_idx += 1;
+        }
+        if let Some(prefix) = &q.prefix {
+            sql.push_str(&format!(" AND ({key_expr}) LIKE ?{p_idx} ESCAPE '\\'"));
+            binds.push(format!("{}%", escape_like(prefix)).into());
+            p_idx += 1;
         }
         if let Some(glob) = &q.glob {
-            sql.push_str(&format!(
-                " AND EXISTS (SELECT 1 FROM container_mapping cm
-                              WHERE cm.file_id = o.file_id AND cm.target_file_ref = 0
-                                AND cm.target_path_id = o.path_id AND cm.container_path GLOB ?{p_idx})"
-            ));
+            sql.push_str(&format!(" AND ({key_expr}) GLOB ?{p_idx}"));
             binds.push(glob.clone().into());
             p_idx += 1;
         }
+        if let Some(text) = &q.text {
+            sql.push_str(&format!(" AND LOWER({key_expr}) LIKE ?{p_idx} ESCAPE '\\'"));
+            binds.push(format!("%{}%", escape_like(&text.to_lowercase())).into());
+            p_idx += 1;
+        }
 
-        sql.push_str(&format!(" ORDER BY o.file_id ASC, o.path_id ASC LIMIT ?{p_idx}"));
+        let order = match q.sort {
+            SortOrder::IdAsc => "o.file_id ASC, o.path_id ASC",
+            SortOrder::KeyAsc => "obj_key ASC, o.file_id ASC, o.path_id ASC",
+            SortOrder::KeyDesc => "obj_key DESC, o.file_id ASC, o.path_id ASC",
+        };
+        sql.push_str(&format!(" ORDER BY {order} LIMIT ?{p_idx}"));
         binds.push(((limit + 1) as i64).into());
 
         let mut stmt = self.conn.prepare(&sql).map_err(map_sql_err)?;
@@ -1811,16 +2437,19 @@ impl AssetIndexDb {
                 let bsize: i64 = r.get(3)?;
                 let bid: i64 = r.get(4)?;
                 let sf_name: String = r.get(5)?;
-                let cpath: Option<String> = r.get(6)?;
+                let obj_key: String = r.get(6)?;
                 let mut extra = BTreeMap::new();
-                extra.insert("serialized_file".to_string(), serde_json::Value::String(sf_name.clone()));
+                extra.insert(
+                    "serialized_file".to_string(),
+                    serde_json::Value::String(sf_name.clone()),
+                );
                 extra.insert("class_id".to_string(), serde_json::Value::from(cid));
                 Ok(AssetSummary {
                     kind: QueryKind::Objects,
                     id: format!("{fid}:{pid}"),
-                    key: cpath.unwrap_or_else(|| format!("{sf_name}#{pid}")),
+                    key: obj_key,
                     internal_id: Some(sf_name),
-                    asset_type: Some(class_id_to_name(cid).to_string()),
+                    asset_type: Some(Self::format_class_name(cid, &class_dict)),
                     bundle_id: Some(bid),
                     bundle_file: None,
                     availability: None,
@@ -1862,22 +2491,66 @@ impl AssetIndexDb {
         limit: usize,
         cov: IndexCoverage,
     ) -> AssetResult<AssetPage> {
-        let after_id = q
-            .cursor
-            .as_deref()
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0);
-
+        let key_expr = "COALESCE(bank_name, relative_path)";
         let mut sql = String::from(
-            "SELECT id, relative_path, abs_path, magic, size, bank_name, linked_awb_path, catalog_address
-             FROM media_file WHERE id > ?1",
+            "SELECT id, source, relative_path, abs_path, magic, size, bank_name, linked_awb_path, catalog_address
+             FROM media_file WHERE 1=1",
         );
-        let mut binds: Vec<rusqlite::types::Value> = vec![after_id.into()];
-        let mut p_idx = 2usize;
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+        let mut p_idx = 1usize;
+
+        if let Some(raw_cursor) = q.cursor.as_deref().filter(|s| !s.is_empty()) {
+            match q.sort {
+                SortOrder::IdAsc => {
+                    let after_id = raw_cursor.parse::<i64>().unwrap_or(0);
+                    sql.push_str(&format!(" AND id > ?{p_idx}"));
+                    binds.push(after_id.into());
+                    p_idx += 1;
+                }
+                SortOrder::KeyAsc | SortOrder::KeyDesc => {
+                    let parsed_pair: Option<(i64, String)> =
+                        if let Some(rest) = raw_cursor.strip_prefix("k:") {
+                            rest.split_once(':').and_then(|(id_s, k_s)| {
+                                id_s.parse::<i64>().ok().map(|id| (id, k_s.to_string()))
+                            })
+                        } else if let Ok(id_only) = raw_cursor.parse::<i64>() {
+                            self.conn
+                                .query_row(
+                                    "SELECT COALESCE(bank_name, relative_path) FROM media_file WHERE id = ?1",
+                                    params![id_only],
+                                    |r| r.get::<_, String>(0),
+                                )
+                                .optional()
+                                .map_err(map_sql_err)?
+                                .map(|k| (id_only, k))
+                        } else {
+                            None
+                        };
+                    if let Some((after_id, after_key)) = parsed_pair {
+                        let cmp_op = if q.sort == SortOrder::KeyAsc { ">" } else { "<" };
+                        let k_idx = p_idx;
+                        let id_idx = p_idx + 1;
+                        sql.push_str(&format!(
+                            " AND ({key_expr} {cmp_op} ?{k_idx} OR ({key_expr} = ?{k_idx} AND id > ?{id_idx}))"
+                        ));
+                        binds.push(after_key.into());
+                        binds.push(after_id.into());
+                        p_idx += 2;
+                    }
+                }
+            }
+        }
 
         if let Some(tn) = &q.asset_type {
             sql.push_str(&format!(" AND magic = ?{p_idx}"));
             binds.push(tn.clone().into());
+            p_idx += 1;
+        }
+        if let Some(prefix) = &q.prefix {
+            sql.push_str(&format!(
+                " AND (COALESCE(bank_name,'') LIKE ?{p_idx} ESCAPE '\\' OR relative_path LIKE ?{p_idx} ESCAPE '\\')"
+            ));
+            binds.push(format!("{}%", escape_like(prefix)).into());
             p_idx += 1;
         }
         if let Some(glob) = &q.glob {
@@ -1895,28 +2568,40 @@ impl AssetIndexDb {
             p_idx += 1;
         }
 
-        sql.push_str(&format!(" ORDER BY id ASC LIMIT ?{p_idx}"));
+        let order = match q.sort {
+            SortOrder::IdAsc => "id ASC",
+            SortOrder::KeyAsc => "COALESCE(bank_name, relative_path) ASC, id ASC",
+            SortOrder::KeyDesc => "COALESCE(bank_name, relative_path) DESC, id ASC",
+        };
+        sql.push_str(&format!(" ORDER BY {order} LIMIT ?{p_idx}"));
         binds.push(((limit + 1) as i64).into());
 
         let mut stmt = self.conn.prepare(&sql).map_err(map_sql_err)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(binds), |r| {
                 let id: i64 = r.get(0)?;
-                let rel: String = r.get(1)?;
-                let abs: String = r.get(2)?;
-                let magic: String = r.get(3)?;
-                let size: i64 = r.get(4)?;
-                let bank: Option<String> = r.get(5)?;
-                let linked: Option<String> = r.get(6)?;
-                let caddr: Option<String> = r.get(7)?;
+                let src: String = r.get(1)?;
+                let rel: String = r.get(2)?;
+                let abs: String = r.get(3)?;
+                let magic: String = r.get(4)?;
+                let size: i64 = r.get(5)?;
+                let bank: Option<String> = r.get(6)?;
+                let linked: Option<String> = r.get(7)?;
+                let caddr: Option<String> = r.get(8)?;
                 let mut extra = BTreeMap::new();
                 extra.insert("abs_path".to_string(), serde_json::Value::String(abs));
+                extra.insert("source".to_string(), serde_json::Value::String(src.clone()));
                 if let Some(la) = linked {
                     extra.insert("linked_awb_path".to_string(), serde_json::Value::String(la));
                 }
                 if let Some(ca) = caddr {
                     extra.insert("catalog_address".to_string(), serde_json::Value::String(ca));
                 }
+                let avail = if src == "persistent" {
+                    Availability::Cached
+                } else {
+                    Availability::Installed
+                };
                 Ok(AssetSummary {
                     kind: QueryKind::Media,
                     id: id.to_string(),
@@ -1925,7 +2610,7 @@ impl AssetIndexDb {
                     asset_type: Some(magic),
                     bundle_id: None,
                     bundle_file: None,
-                    availability: Some(Availability::Installed),
+                    availability: Some(avail),
                     index_status: Some("indexed".to_string()),
                     path_id: None,
                     size: Some(size.max(0) as u64),
@@ -1972,29 +2657,55 @@ impl AssetIndexDb {
             .map_err(map_sql_err)
     }
 
+    fn best_local_file_with_rel(&self, bundle_id: i64) -> AssetResult<Option<(String, String)>> {
+        self.conn
+            .query_row(
+                "SELECT abs_path, relative_path FROM local_file
+                 WHERE bundle_id = ?1
+                 ORDER BY CASE source WHEN 'install' THEN 0 WHEN 'cache' THEN 1 ELSE 2 END
+                 LIMIT 1",
+                params![bundle_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)
+    }
+
     /// Resolve full metadata and dependency statuses for one `AssetRef`.
     pub fn resolve_metadata(&self, asset: &AssetRef) -> AssetResult<AssetMetadata> {
-        let cov = self.coverage(asset.version_id)?;
+        let cov = self.coverage_for_source(asset.version_id, Some(asset.source.as_str()))?;
 
         // Sound/ media path resolution
         if let Some(mp) = &asset.media_path {
-            let row: Option<(String, String, String, i64, Option<String>, Option<String>, Option<String>)> = self
+            let row: Option<MediaQueryRow> = self
                 .conn
                 .query_row(
-                    "SELECT relative_path, abs_path, magic, size, bank_name, cue_names_json, linked_awb_path
+                    "SELECT source, relative_path, abs_path, magic, size, bank_name, cue_names_json, linked_awb_path
                      FROM media_file
                      WHERE relative_path = ?1 OR abs_path = ?1 OR bank_name = ?1
                      LIMIT 1",
                     params![mp],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                        ))
+                    },
                 )
                 .optional()
                 .map_err(map_sql_err)?;
-            let Some((rel, abs, magic, size, bank, cues_json, linked_awb)) = row else {
+            let Some((src, rel, abs, magic, size, bank, cues_json, linked_awb)) = row else {
                 return Err(AssetError::not_found(format!("media file not found: {mp}")));
             };
             let mut details = BTreeMap::new();
             details.insert("magic".to_string(), serde_json::Value::String(magic.clone()));
+            details.insert("source".to_string(), serde_json::Value::String(src.clone()));
             if let Some(b) = bank {
                 details.insert("bank_name".to_string(), serde_json::Value::String(b));
             }
@@ -2006,13 +2717,18 @@ impl AssetIndexDb {
                     details.insert("cues".to_string(), v);
                 }
             }
+            let avail = if Path::new(&abs).is_file() {
+                if src == "persistent" {
+                    Availability::Cached
+                } else {
+                    Availability::Installed
+                }
+            } else {
+                Availability::Missing
+            };
             return Ok(AssetMetadata {
                 asset_ref: asset.clone(),
-                availability: if Path::new(&abs).is_file() {
-                    Availability::Installed
-                } else {
-                    Availability::Missing
-                },
+                availability: avail,
                 index_status: "indexed".to_string(),
                 asset_type: Some(magic),
                 internal_id: Some(rel),
@@ -2035,114 +2751,182 @@ impl AssetIndexDb {
             ));
         };
 
+        let mut extra_details: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+
         // Locate owning bundle & address metadata
-        let (bid, bfile, bname, internal_id, asset_type, avail_str, status, chash, bsize, crc): (
-            i64,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            String,
-            String,
-            Option<String>,
-            i64,
-            i64,
-        ) = if let Some(key) = &asset.key {
-            let row = self
-                .conn
-                .query_row(
-                    "SELECT vb.bundle_id, vb.bundle_file, vb.logical_name, aa.internal_id, td.name,
-                            vb.availability, b.status, b.content_hash, b.size, b.crc
-                     FROM asset_address aa
-                     LEFT JOIN type_dict td ON td.id = aa.type_id
-                     JOIN version_bundle vb ON vb.version_id = aa.version_id AND vb.bundle_id = aa.owner_bundle_id
-                     JOIN bundle b ON b.id = vb.bundle_id
-                     WHERE aa.version_id = ?1 AND aa.key = ?2
-                     ORDER BY aa.location_ordinal ASC
-                     LIMIT 1",
-                    params![vid, key],
-                    |r| {
+        let (bid, bfile, bname, internal_id, asset_type, avail_str, status, chash, bsize, crc): AddrMetaRow =
+            if let Some(key) = &asset.key {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT vb.bundle_id, vb.bundle_file, vb.logical_name, aa.internal_id, td.name,
+                                vb.availability, b.status, b.content_hash, b.size, b.crc, aa.location_ordinal
+                         FROM asset_address aa
+                         LEFT JOIN type_dict td ON td.id = aa.type_id
+                         JOIN version_bundle vb ON vb.version_id = aa.version_id AND vb.bundle_id = aa.owner_bundle_id
+                         JOIN bundle b ON b.id = vb.bundle_id
+                         WHERE aa.version_id = ?1 AND aa.key = ?2
+                         ORDER BY aa.location_ordinal ASC, aa.id ASC",
+                    )
+                    .map_err(map_sql_err)?;
+                let mut all_matches: Vec<(AddrMetaRow, i64)> = Vec::new();
+                let rows = stmt
+                    .query_map(params![vid, key], |r| {
                         Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                            r.get(7)?,
-                            r.get(8)?,
-                            r.get(9)?,
+                            (
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                                r.get(6)?,
+                                r.get(7)?,
+                                r.get(8)?,
+                                r.get(9)?,
+                            ),
+                            r.get::<_, i64>(10)?,
                         ))
-                    },
-                )
-                .optional()
-                .map_err(map_sql_err)?;
-            match row {
-                Some(r) => r,
-                None => {
+                    })
+                    .map_err(map_sql_err)?;
+                for item in rows {
+                    all_matches.push(item.map_err(map_sql_err)?);
+                }
+                if all_matches.is_empty() {
                     return Err(AssetError::not_found(format!(
                         "asset address '{key}' not found in version {vid}"
                     )));
                 }
-            }
-        } else if let Some(bf) = asset
-            .bundle_file
-            .as_deref()
-            .or_else(|| asset.object.as_ref().map(|o| o.bundle_file.as_str()))
-        {
-            let row = self
-                .conn
-                .query_row(
-                    "SELECT vb.bundle_id, vb.bundle_file, vb.logical_name, vb.internal_id, NULL,
-                            vb.availability, b.status, b.content_hash, b.size, b.crc
-                     FROM version_bundle vb
-                     JOIN bundle b ON b.id = vb.bundle_id
-                     WHERE vb.version_id = ?1 AND (vb.bundle_file = ?2 OR vb.logical_name = ?2)
-                     LIMIT 1",
-                    params![vid, bf],
-                    |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                            r.get(7)?,
-                            r.get(8)?,
-                            r.get(9)?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(map_sql_err)?;
-            match row {
-                Some(r) => r,
-                None => {
-                    return Err(AssetError::not_found(format!(
-                        "bundle '{bf}' not found in version {vid}"
-                    )));
+                if all_matches.len() > 1 {
+                    extra_details.insert(
+                        "location_count".to_string(),
+                        serde_json::Value::from(all_matches.len()),
+                    );
+                    let locs_json: Vec<serde_json::Value> = all_matches
+                        .iter()
+                        .take(32)
+                        .map(|(m, ord)| {
+                            serde_json::json!({
+                                "location_ordinal": ord,
+                                "bundle_file": m.1,
+                                "internal_id": m.3,
+                                "asset_type": m.4,
+                                "availability": m.5,
+                            })
+                        })
+                        .collect();
+                    extra_details.insert(
+                        "all_locations".to_string(),
+                        serde_json::Value::Array(locs_json),
+                    );
                 }
-            }
-        } else {
-            return Err(AssetError::invalid_argument(
-                "AssetRef must specify key, bundle_file, object, or media_path",
-            ));
-        };
+                let chosen = all_matches
+                    .iter()
+                    .find(|(m, ord)| {
+                        let ord_ok = asset
+                            .location_ordinal
+                            .map(|want| *ord == want as i64)
+                            .unwrap_or(true);
+                        let iid_ok = asset
+                            .internal_id
+                            .as_deref()
+                            .map(|want| m.3.as_deref() == Some(want))
+                            .unwrap_or(true);
+                        ord_ok && iid_ok
+                    })
+                    .map(|(m, _)| m.clone());
+                match chosen {
+                    Some(r) => r,
+                    None => {
+                        return Err(AssetError::not_found(format!(
+                            "asset address '{key}' with requested locator not found in version {vid}"
+                        )));
+                    }
+                }
+            } else if let Some(bf) = asset
+                .bundle_file
+                .as_deref()
+                .or_else(|| asset.object.as_ref().map(|o| o.bundle_file.as_str()))
+            {
+                let row: Option<AddrMetaRow> = self
+                    .conn
+                    .query_row(
+                        "SELECT vb.bundle_id, vb.bundle_file, vb.logical_name, vb.internal_id, NULL,
+                                vb.availability, b.status, b.content_hash, b.size, b.crc
+                         FROM version_bundle vb
+                         JOIN bundle b ON b.id = vb.bundle_id
+                         WHERE vb.version_id = ?1 AND (vb.bundle_file = ?2 OR vb.logical_name = ?2)
+                         LIMIT 1",
+                        params![vid, bf],
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                                r.get(6)?,
+                                r.get(7)?,
+                                r.get(8)?,
+                                r.get(9)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(map_sql_err)?;
+                match row {
+                    Some(r) => r,
+                    None => {
+                        return Err(AssetError::not_found(format!(
+                            "bundle '{bf}' not found in version {vid}"
+                        )));
+                    }
+                }
+            } else {
+                return Err(AssetError::invalid_argument(
+                    "AssetRef must specify key, bundle_file, object, or media_path",
+                ));
+            };
 
         let availability = Availability::parse(&avail_str).unwrap_or(Availability::Missing);
-        if !availability.is_locally_readable() {
+        let local_with_rel = self.best_local_file_with_rel(bid)?;
+        let is_sound_backed = local_with_rel
+            .as_ref()
+            .map(|(_, rel)| is_sound_backed_relative_path(Some(rel.as_str())))
+            .unwrap_or(false);
+        if (!availability.is_locally_readable() || is_sound_backed) && asset.object.is_none() {
             if let Some(key) = &asset.key {
-                if let Some(sound_meta) = self.try_resolve_sound_backed_address(asset, key, cov.clone())? {
+                if let Some(sound_meta) =
+                    self.try_resolve_sound_backed_address(asset, key, cov.clone())?
+                {
                     return Ok(sound_meta);
                 }
             }
         }
-        let local_path = self.best_local_path_for_bundle(bid)?;
+        let local_path = local_with_rel.map(|(abs, _)| abs);
         let dependencies = self.load_dependencies_for_bundle(vid, bid)?;
-        let objects = self.load_objects_for_bundle(bid, 200)?;
+
+        // When an explicit `ObjectKey` is requested, validate L1 coverage and return ONLY that exact object!
+        let objects = if let Some(obj_key) = &asset.object {
+            if status != "indexed" {
+                return Err(AssetError::index_incomplete(format!(
+                    "L1 object index not yet built for bundle '{bfile}' (status={status})"
+                )));
+            }
+            let exact = self.load_exact_object(bid, &obj_key.serialized_file, obj_key.path_id)?;
+            match exact {
+                Some(o) => vec![o],
+                None => {
+                    return Err(AssetError::not_found(format!(
+                        "object {}#{} not found in bundle '{bfile}'",
+                        obj_key.serialized_file, obj_key.path_id
+                    )));
+                }
+            }
+        } else {
+            self.load_objects_for_bundle(bid, 200)?
+        };
 
         Ok(AssetMetadata {
             asset_ref: asset.clone(),
@@ -2158,9 +2942,53 @@ impl AssetIndexDb {
             crc: crc.max(0) as u32,
             dependencies,
             objects,
-            details: BTreeMap::new(),
+            details: extra_details,
             coverage: cov,
         })
+    }
+
+    fn load_exact_object(
+        &self,
+        bundle_id: i64,
+        serialized_file: &str,
+        path_id: i64,
+    ) -> AssetResult<Option<ObjectMetaSummary>> {
+        let class_dict = self.class_name_map()?;
+        self.conn
+            .query_row(
+                "SELECT sf.internal_name, o.path_id, o.class_id, o.byte_offset, o.byte_size,
+                        (SELECT cm.container_path FROM container_mapping cm
+                         WHERE cm.target_path_id = o.path_id
+                           AND ((cm.file_id = o.file_id AND cm.target_file_ref = 0)
+                                OR (cm.target_file_ref > 0 AND EXISTS (
+                                    SELECT 1 FROM external_ref er
+                                    WHERE er.file_id = cm.file_id
+                                      AND er.ref_index = cm.target_file_ref
+                                      AND LOWER(COALESCE(er.cab, '')) = LOWER(sf.internal_name)
+                                )))
+                         LIMIT 1)
+                 FROM object o
+                 JOIN serialized_file sf ON sf.id = o.file_id
+                 WHERE sf.bundle_id = ?1
+                   AND LOWER(sf.internal_name) = LOWER(?2)
+                   AND o.path_id = ?3
+                 LIMIT 1",
+                params![bundle_id, serialized_file, path_id],
+                |r| {
+                    let cid: i32 = r.get(2)?;
+                    Ok(ObjectMetaSummary {
+                        serialized_file: r.get(0)?,
+                        path_id: r.get(1)?,
+                        class_id: cid,
+                        class_name: Self::format_class_name(cid, &class_dict),
+                        byte_offset: r.get::<_, i64>(3)?.max(0) as u64,
+                        byte_size: r.get::<_, i64>(4)?.max(0) as u64,
+                        container_path: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(map_sql_err)
     }
 
     fn try_resolve_sound_backed_address(
@@ -2170,18 +2998,10 @@ impl AssetIndexDb {
         cov: IndexCoverage,
     ) -> AssetResult<Option<AssetMetadata>> {
         let hash_name = sound_file_hash_name(key);
-        let row: Option<(
-            String,
-            String,
-            String,
-            i64,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        )> = self
+        let row: Option<MediaQueryRow> = self
             .conn
             .query_row(
-                "SELECT relative_path, abs_path, magic, size, bank_name, cue_names_json, linked_awb_path
+                "SELECT source, relative_path, abs_path, magic, size, bank_name, cue_names_json, linked_awb_path
                  FROM media_file
                  WHERE catalog_address = ?1 OR UPPER(relative_path) = ?2
                  ORDER BY CASE source WHEN 'persistent' THEN 0 ELSE 1 END
@@ -2196,16 +3016,18 @@ impl AssetIndexDb {
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
+                        r.get(7)?,
                     ))
                 },
             )
             .optional()
             .map_err(map_sql_err)?;
 
-        if let Some((rel, abs, magic, size, bank, cues_json, linked_awb)) = row {
+        if let Some((src, rel, abs, magic, size, bank, cues_json, linked_awb)) = row {
             if Path::new(&abs).is_file() {
                 let mut details = BTreeMap::new();
                 details.insert("magic".to_string(), serde_json::Value::String(magic.clone()));
+                details.insert("source".to_string(), serde_json::Value::String(src.clone()));
                 details.insert("backed_by_sound_dir".to_string(), serde_json::Value::Bool(true));
                 details.insert("catalog_address".to_string(), serde_json::Value::String(key.to_string()));
                 if let Some(b) = bank {
@@ -2221,7 +3043,11 @@ impl AssetIndexDb {
                 }
                 return Ok(Some(AssetMetadata {
                     asset_ref: asset.clone(),
-                    availability: Availability::Installed,
+                    availability: if src == "persistent" {
+                        Availability::Cached
+                    } else {
+                        Availability::Installed
+                    },
                     index_status: "indexed".to_string(),
                     asset_type: Some(magic),
                     internal_id: Some(rel),
@@ -2250,12 +3076,24 @@ impl AssetIndexDb {
             .optional()
             .map_err(map_sql_err)?;
         if let Some(sample) = sample_install_bundle {
-            if let Some(streaming_assets) = Path::new(&sample)
+            let sp = Path::new(&sample);
+            // Handle both `StreamingAssets/aa/StandaloneWindows64/<file>` and `StreamingAssets/Sound/<file>`
+            let sound_dir_opt = if sp
                 .parent()
-                .and_then(Path::parent)
-                .and_then(Path::parent)
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(|s| s.eq_ignore_ascii_case("Sound"))
+                .unwrap_or(false)
             {
-                let cand = streaming_assets.join("Sound").join(&hash_name);
+                sp.parent().map(Path::to_path_buf)
+            } else {
+                sp.parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::parent)
+                    .map(|sa| sa.join("Sound"))
+            };
+            if let Some(sound_dir) = sound_dir_opt {
+                let cand = sound_dir.join(&hash_name);
                 if cand.is_file() {
                     if let Ok(info) = inspect_media_file(&cand, false) {
                         if info.kind != CriKind::Unknown {
@@ -2284,6 +3122,29 @@ impl AssetIndexDb {
                                         details.insert("cues".to_string(), v);
                                     }
                                 }
+                                // Resolve linked AWB by StreamAwbHash MD5 via `media_file` or sibling `.awb` key
+                                if let Some(md5) = &acb.stream_awb_md5 {
+                                    let linked: Option<String> = self
+                                        .conn
+                                        .query_row(
+                                            "SELECT abs_path FROM media_file WHERE content_md5 = ?1 LIMIT 1",
+                                            params![md5],
+                                            |r| r.get(0),
+                                        )
+                                        .optional()
+                                        .map_err(map_sql_err)?;
+                                    let linked_path = linked.or_else(|| {
+                                        let awb_key = key.strip_suffix(".acb").map(|p| format!("{p}.awb"))?;
+                                        let awb_cand = sound_dir.join(sound_file_hash_name(&awb_key));
+                                        awb_cand.is_file().then(|| awb_cand.to_string_lossy().into_owned())
+                                    });
+                                    if let Some(la) = linked_path {
+                                        details.insert(
+                                            "linked_awb_path".to_string(),
+                                            serde_json::Value::String(la),
+                                        );
+                                    }
+                                }
                             }
                             return Ok(Some(AssetMetadata {
                                 asset_ref: asset.clone(),
@@ -2310,47 +3171,107 @@ impl AssetIndexDb {
         Ok(None)
     }
 
+    /// Load dependency closure for a bundle: unions L0 declared `dependency` edges
+    /// with transitive L1 `external_ref.cab -> serialized_file.internal_name` edges (03 §4).
     fn load_dependencies_for_bundle(
         &self,
         version_id: i64,
         owner_bundle_id: i64,
     ) -> AssetResult<Vec<DependencyStatus>> {
+        let mut seen: HashSet<i64> = HashSet::new();
+        seen.insert(owner_bundle_id);
+        let mut queue: VecDeque<i64> = VecDeque::new();
+        queue.push_back(owner_bundle_id);
+        let mut dep_ids: Vec<i64> = Vec::new();
+
+        let mut l0_stmt = self
+            .conn
+            .prepare(
+                "SELECT dep_bundle_id FROM dependency
+                 WHERE version_id = ?1 AND owner_bundle_id = ?2",
+            )
+            .map_err(map_sql_err)?;
+        let mut l1_stmt = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT sf_target.bundle_id
+                 FROM serialized_file sf_src
+                 JOIN external_ref er ON er.file_id = sf_src.id
+                 JOIN serialized_file sf_target ON LOWER(sf_target.internal_name) = LOWER(er.cab)
+                 JOIN version_bundle vb ON vb.version_id = ?1 AND vb.bundle_id = sf_target.bundle_id
+                 WHERE sf_src.bundle_id = ?2 AND er.cab IS NOT NULL AND er.cab != ''",
+            )
+            .map_err(map_sql_err)?;
+
+        while let Some(cur_bid) = queue.pop_front() {
+            // 1. L0 catalog dependencies
+            let l0_rows = l0_stmt
+                .query_map(params![version_id, cur_bid], |r| r.get::<_, i64>(0))
+                .map_err(map_sql_err)?;
+            for item in l0_rows {
+                let dbid = item.map_err(map_sql_err)?;
+                if seen.insert(dbid) {
+                    dep_ids.push(dbid);
+                    queue.push_back(dbid);
+                }
+            }
+            // 2. L1 CAB external_ref transitive dependencies
+            let l1_rows = l1_stmt
+                .query_map(params![version_id, cur_bid], |r| r.get::<_, i64>(0))
+                .map_err(map_sql_err)?;
+            for item in l1_rows {
+                let dbid = item.map_err(map_sql_err)?;
+                if seen.insert(dbid) {
+                    dep_ids.push(dbid);
+                    queue.push_back(dbid);
+                }
+            }
+        }
+        drop(l0_stmt);
+        drop(l1_stmt);
+
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT vb.bundle_id, vb.bundle_file, vb.logical_name, vb.availability, b.size, b.crc
-                 FROM dependency d
-                 JOIN version_bundle vb ON vb.version_id = d.version_id AND vb.bundle_id = d.dep_bundle_id
+                "SELECT vb.bundle_id, vb.bundle_file, vb.logical_name, b.content_hash,
+                        vb.availability, b.size, b.crc
+                 FROM version_bundle vb
                  JOIN bundle b ON b.id = vb.bundle_id
-                 WHERE d.version_id = ?1 AND d.owner_bundle_id = ?2
-                 ORDER BY vb.bundle_file ASC",
+                 WHERE vb.version_id = ?1 AND vb.bundle_id = ?2
+                 LIMIT 1",
             )
             .map_err(map_sql_err)?;
-        let rows = stmt
-            .query_map(params![version_id, owner_bundle_id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                ))
-            })
-            .map_err(map_sql_err)?;
-        let mut out = Vec::new();
-        for item in rows {
-            let (dep_bid, bfile, bname, av, sz, crc) = item.map_err(map_sql_err)?;
-            let lp = self.best_local_path_for_bundle(dep_bid)?;
-            out.push(DependencyStatus {
-                bundle_file: bfile,
-                bundle_name: bname,
-                availability: Availability::parse(&av).unwrap_or(Availability::Missing),
-                local_path: lp,
-                bundle_size: sz.max(0) as u64,
-                crc: crc.max(0) as u32,
-            });
+
+        let mut out = Vec::with_capacity(dep_ids.len());
+        for dep_bid in dep_ids {
+            let row: Option<DepQueryRow> = stmt
+                .query_row(params![version_id, dep_bid], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })
+                .optional()
+                .map_err(map_sql_err)?;
+            if let Some((bid, bfile, bname, chash, av, sz, crc)) = row {
+                let lp = self.best_local_path_for_bundle(bid)?;
+                out.push(DependencyStatus {
+                    bundle_file: bfile,
+                    bundle_name: bname,
+                    content_hash: chash,
+                    availability: Availability::parse(&av).unwrap_or(Availability::Missing),
+                    local_path: lp,
+                    bundle_size: sz.max(0) as u64,
+                    crc: crc.max(0) as u32,
+                });
+            }
         }
+        out.sort_by(|a, b| a.bundle_file.cmp(&b.bundle_file));
         Ok(out)
     }
 
@@ -2359,12 +3280,20 @@ impl AssetIndexDb {
         bundle_id: i64,
         limit: usize,
     ) -> AssetResult<Vec<ObjectMetaSummary>> {
+        let class_dict = self.class_name_map()?;
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT sf.internal_name, o.path_id, o.class_id, o.byte_offset, o.byte_size,
                         (SELECT cm.container_path FROM container_mapping cm
-                         WHERE cm.file_id = o.file_id AND cm.target_file_ref = 0 AND cm.target_path_id = o.path_id
+                         WHERE cm.target_path_id = o.path_id
+                           AND ((cm.file_id = o.file_id AND cm.target_file_ref = 0)
+                                OR (cm.target_file_ref > 0 AND EXISTS (
+                                    SELECT 1 FROM external_ref er
+                                    WHERE er.file_id = cm.file_id
+                                      AND er.ref_index = cm.target_file_ref
+                                      AND LOWER(COALESCE(er.cab, '')) = LOWER(sf.internal_name)
+                                )))
                          LIMIT 1)
                  FROM object o
                  JOIN serialized_file sf ON sf.id = o.file_id
@@ -2380,7 +3309,7 @@ impl AssetIndexDb {
                     serialized_file: r.get(0)?,
                     path_id: r.get(1)?,
                     class_id: cid,
-                    class_name: class_id_to_name(cid).to_string(),
+                    class_name: Self::format_class_name(cid, &class_dict),
                     byte_offset: r.get::<_, i64>(3)?.max(0) as u64,
                     byte_size: r.get::<_, i64>(4)?.max(0) as u64,
                     container_path: r.get(5)?,
@@ -2392,6 +3321,23 @@ impl AssetIndexDb {
             out.push(item.map_err(map_sql_err)?);
         }
         Ok(out)
+    }
+
+    fn bundle_identity_hex(&self, version_id: i64, bundle_file: &str) -> Option<String> {
+        let blob: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT b.identity FROM version_bundle vb
+                 JOIN bundle b ON b.id = vb.bundle_id
+                 WHERE vb.version_id = ?1 AND (vb.bundle_file = ?2 OR vb.logical_name = ?2)
+                 LIMIT 1",
+                params![version_id, bundle_file],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        blob.map(|b| hex_lower(&b))
     }
 
     /// Resolve the complete dependency closure for an asset and collect any
@@ -2437,7 +3383,10 @@ impl AssetIndexDb {
             });
         } else if let Some(p) = &meta.local_path {
             all_local_paths.push(PathBuf::from(p));
-            fp_parts.push(format!("{}:{}", target_bfile, meta.crc));
+            fp_parts.push(
+                self.bundle_identity_hex(vid, &target_bfile)
+                    .unwrap_or_else(|| format!("{target_bfile}:{}", meta.crc)),
+            );
         }
 
         for dep in &meta.dependencies {
@@ -2456,19 +3405,37 @@ impl AssetIndexDb {
                 missing.push(MissingDependency {
                     bundle_file: dep.bundle_file.clone(),
                     bundle_name: dep.bundle_name.clone(),
-                    content_hash: None,
+                    content_hash: dep.content_hash.clone(),
                     availability: eff_av,
                     bundle_size: dep.bundle_size,
                     crc: dep.crc,
                     fetchable_via_cdn: eff_av == Availability::RemoteOnly,
                 });
             } else if let Some(p) = &dep.local_path {
-                all_local_paths.push(PathBuf::from(p));
-                fp_parts.push(format!("{}:{}", dep.bundle_file, dep.crc));
+                // Skip raw Sound/ CRIWARE files from UnityPy bundle dep lists
+                let is_sound_dep = p
+                    .replace('\\', "/")
+                    .to_ascii_lowercase()
+                    .contains("/sound/");
+                if !is_sound_dep {
+                    all_local_paths.push(PathBuf::from(p));
+                }
+                fp_parts.push(
+                    self.bundle_identity_hex(vid, &dep.bundle_file)
+                        .unwrap_or_else(|| format!("{}:{}", dep.bundle_file, dep.crc)),
+                );
             }
         }
 
         fp_parts.sort();
+        fp_parts.dedup();
+        let mut h = Sha256::new();
+        for part in &fp_parts {
+            h.update(part.as_bytes());
+            h.update(b"\n");
+        }
+        let dep_fingerprint = hex_lower(&h.finalize());
+
         Ok(ResolvedClosure {
             version_id: vid,
             asset_version: ver.asset_version,
@@ -2479,12 +3446,19 @@ impl AssetIndexDb {
             dependencies: meta.dependencies,
             missing,
             all_local_paths,
-            dep_fingerprint: fp_parts.join("|"),
+            dep_fingerprint,
         })
     }
 
     pub fn index_status(&self) -> AssetResult<IndexStatusReport> {
-        let vid = self.latest_version_id()?;
+        self.index_status_for_version(None)
+    }
+
+    pub fn index_status_for_version(&self, version_id: Option<i64>) -> AssetResult<IndexStatusReport> {
+        let vid = match version_id {
+            Some(v) => Some(v),
+            None => self.latest_version_id()?,
+        };
         let version = match vid {
             Some(v) => self.get_version(v)?,
             None => None,
@@ -2578,6 +3552,16 @@ impl AssetIndexDb {
         to_version: i64,
         sample_limit: usize,
     ) -> AssetResult<VersionDiffReport> {
+        self.diff_versions_with_options(from_version, to_version, sample_limit, true)
+    }
+
+    pub fn diff_versions_with_options(
+        &self,
+        from_version: i64,
+        to_version: i64,
+        sample_limit: usize,
+        include_l1: bool,
+    ) -> AssetResult<VersionDiffReport> {
         let fv = self
             .get_version(from_version)?
             .ok_or_else(|| AssetError::not_found(format!("version {from_version} not found")))?;
@@ -2585,7 +3569,8 @@ impl AssetIndexDb {
             .get_version(to_version)?
             .ok_or_else(|| AssetError::not_found(format!("version {to_version} not found")))?;
 
-        let load_bundles = |vid: i64| -> AssetResult<HashMap<String, (i64, Vec<u8>, String)>> {
+        type BundleRowMap = HashMap<String, (i64, Vec<u8>, String)>;
+        let load_bundles = |vid: i64| -> AssetResult<BundleRowMap> {
             let mut stmt = self
                 .conn
                 .prepare(
@@ -2621,7 +3606,7 @@ impl AssetIndexDb {
         let mut bundles_removed = Vec::new();
         let mut bundles_changed = Vec::new();
         let mut bundles_unchanged = 0usize;
-        let mut bundle_l1_diffs: BTreeMap<String, BundleL1DiffSummary> = BTreeMap::new();
+        let mut changed_meta: Vec<(String, i64, i64, String, String)> = Vec::new();
 
         for (name, (bid_new, id_new, st_new)) in &new_b {
             match old_b.get(name) {
@@ -2629,12 +3614,13 @@ impl AssetIndexDb {
                 Some((_, id_old, _)) if id_old == id_new => bundles_unchanged += 1,
                 Some((bid_old, _, st_old)) => {
                     bundles_changed.push(name.clone());
-                    if bundle_l1_diffs.len() < sample_limit.max(50) {
-                        bundle_l1_diffs.insert(
-                            name.clone(),
-                            self.diff_bundle_l1(*bid_old, *bid_new, st_old, st_new)?,
-                        );
-                    }
+                    changed_meta.push((
+                        name.clone(),
+                        *bid_old,
+                        *bid_new,
+                        st_old.clone(),
+                        st_new.clone(),
+                    ));
                 }
             }
         }
@@ -2646,6 +3632,21 @@ impl AssetIndexDb {
         bundles_added.sort();
         bundles_removed.sort();
         bundles_changed.sort();
+        // Deterministic sorting BEFORE applying L1 diff truncation limit
+        changed_meta.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut bundle_l1_diffs: BTreeMap<String, BundleL1DiffSummary> = BTreeMap::new();
+        if include_l1 {
+            let class_dict = self.class_name_map()?;
+            for (name, bid_old, bid_new, st_old, st_new) in
+                changed_meta.into_iter().take(sample_limit.max(50))
+            {
+                bundle_l1_diffs.insert(
+                    name,
+                    self.diff_bundle_l1(bid_old, bid_new, &st_old, &st_new, &class_dict)?,
+                );
+            }
+        }
 
         // Preserve full ordered multi-location vectors per key (matching Python `version_diff.py`)
         type AddrLocSig = (Option<String>, Option<String>, Option<String>, Option<Vec<u8>>);
@@ -2764,6 +3765,7 @@ impl AssetIndexDb {
         to_bid: i64,
         from_status: &str,
         to_status: &str,
+        class_dict: &HashMap<i32, String>,
     ) -> AssetResult<BundleL1DiffSummary> {
         if from_status != "indexed" || to_status != "indexed" {
             return Ok(BundleL1DiffSummary {
@@ -2799,6 +3801,21 @@ impl AssetIndexDb {
             Ok(s)
         };
 
+        let count_mapped_objects = |bid: i64| -> AssetResult<usize> {
+            let cnt: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(DISTINCT cm.file_id || ':' || cm.target_path_id)
+                     FROM container_mapping cm
+                     JOIN serialized_file sf ON sf.id = cm.file_id
+                     WHERE sf.bundle_id = ?1 AND cm.target_file_ref = 0",
+                    params![bid],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)?;
+            Ok(cnt.max(0) as usize)
+        };
+
         let load_class_counts = |bid: i64| -> AssetResult<BTreeMap<i32, i64>> {
             let mut stmt = self
                 .conn
@@ -2825,6 +3842,8 @@ impl AssetIndexDb {
 
         let c_from = load_containers(from_bid)?;
         let c_to = load_containers(to_bid)?;
+        let mapped_from = count_mapped_objects(from_bid)?;
+        let mapped_to = count_mapped_objects(to_bid)?;
         let cc_from = load_class_counts(from_bid)?;
         let cc_to = load_class_counts(to_bid)?;
 
@@ -2837,9 +3856,10 @@ impl AssetIndexDb {
         let all_cids: HashSet<i32> = cc_from.keys().chain(cc_to.keys()).copied().collect();
         let mut class_count_deltas = BTreeMap::new();
         for cid in all_cids {
-            let delta = cc_to.get(&cid).copied().unwrap_or(0) - cc_from.get(&cid).copied().unwrap_or(0);
+            let delta =
+                cc_to.get(&cid).copied().unwrap_or(0) - cc_from.get(&cid).copied().unwrap_or(0);
             if delta != 0 {
-                class_count_deltas.insert(class_id_to_name(cid).to_string(), delta);
+                class_count_deltas.insert(Self::format_class_name(cid, class_dict), delta);
             }
         }
 
@@ -2854,39 +3874,109 @@ impl AssetIndexDb {
             containers_kept,
             class_count_deltas,
             unkeyed_objects_match_status: "unknown".to_string(),
-            unkeyed_from_count: total_from.saturating_sub(c_from.len()),
-            unkeyed_to_count: total_to.saturating_sub(c_to.len()),
+            unkeyed_from_count: total_from.saturating_sub(mapped_from),
+            unkeyed_to_count: total_to.saturating_sub(mapped_to),
         })
     }
 
     pub fn gc_unreachable_bundles(&mut self) -> AssetResult<usize> {
         self.ensure_writable()?;
-        let removed = self
-            .conn
+        let tx = self.conn.transaction().map_err(map_sql_err)?;
+        // First prune orphaned `local_file` rows for bundles no longer referenced by any version, address, or dependency
+        tx.execute(
+            "DELETE FROM local_file
+             WHERE bundle_id NOT IN (SELECT DISTINCT bundle_id FROM version_bundle)
+               AND bundle_id NOT IN (SELECT DISTINCT owner_bundle_id FROM asset_address WHERE owner_bundle_id IS NOT NULL)
+               AND bundle_id NOT IN (SELECT DISTINCT owner_bundle_id FROM dependency)
+               AND bundle_id NOT IN (SELECT DISTINCT dep_bundle_id FROM dependency)",
+            [],
+        )
+        .map_err(map_sql_err)?;
+        let removed = tx
             .execute(
                 "DELETE FROM bundle
                  WHERE id NOT IN (SELECT DISTINCT bundle_id FROM version_bundle)
-                   AND id NOT IN (SELECT DISTINCT bundle_id FROM local_file)",
+                   AND id NOT IN (SELECT DISTINCT bundle_id FROM local_file)
+                   AND id NOT IN (SELECT DISTINCT owner_bundle_id FROM asset_address WHERE owner_bundle_id IS NOT NULL)
+                   AND id NOT IN (SELECT DISTINCT owner_bundle_id FROM dependency)
+                   AND id NOT IN (SELECT DISTINCT dep_bundle_id FROM dependency)",
                 [],
             )
             .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
         Ok(removed)
     }
 
-    /// Incrementally index CRIWARE `Sound/` files into `media_file`, skipping unchanged
-    /// `(size, mtime_ns)` files and linking `catalog_address` via `MD5(address).upper()`.
+    pub fn space_stats(&self) -> AssetResult<SpaceStats> {
+        let page_size: i64 = self
+            .conn
+            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .map_err(map_sql_err)?;
+        let page_count: i64 = self
+            .conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .map_err(map_sql_err)?;
+        let freelist_count: i64 = self
+            .conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .map_err(map_sql_err)?;
+        let ps = page_size.max(0) as u64;
+        let pc = page_count.max(0) as u64;
+        let fc = freelist_count.max(0) as u64;
+        Ok(SpaceStats {
+            page_size: ps,
+            page_count: pc,
+            freelist_count: fc,
+            total_bytes: ps.saturating_mul(pc),
+            reclaimable_bytes: ps.saturating_mul(fc),
+        })
+    }
+
+    /// Execute WAL truncate + `VACUUM` only when reclaimable space meets threshold (02 §5).
+    pub fn vacuum_if_safe(&mut self, min_reclaimable_bytes: u64) -> AssetResult<bool> {
+        self.ensure_writable()?;
+        let stats = self.space_stats()?;
+        if stats.reclaimable_bytes < min_reclaimable_bytes {
+            return Ok(false);
+        }
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        self.conn.execute_batch("VACUUM;").map_err(map_sql_err)?;
+        Ok(true)
+    }
+
+    /// Incrementally index CRIWARE `Sound/` files from one directory.
     pub fn index_sound_dir(
         &mut self,
         installation_id: &str,
         source: &str,
         sound_dir: &Path,
     ) -> AssetResult<usize> {
-        self.ensure_writable()?;
         if !sound_dir.is_dir() {
             return Err(AssetError::not_found(format!(
                 "sound directory not found: {}",
                 sound_dir.display()
             )));
+        }
+        self.index_sound_directories(installation_id, &[(source, sound_dir)])
+    }
+
+    /// Incrementally index one or more CRIWARE `Sound/` directories (`install` + `persistent`)
+    /// together in a single pass so ACBs in `persistentDataPath/Sound` pair cleanly with AWBs
+    /// in `StreamingAssets/Sound` (and vice versa), pruning vanished files and re-pairing
+    /// previously unmatched ACBs once their AWB appears.
+    pub fn index_sound_directories(
+        &mut self,
+        installation_id: &str,
+        dirs: &[(&str, &Path)],
+    ) -> AssetResult<usize> {
+        self.ensure_writable()?;
+        let valid_dirs: Vec<(&str, &Path)> = dirs
+            .iter()
+            .copied()
+            .filter(|(_, d)| d.is_dir())
+            .collect();
+        if valid_dirs.is_empty() {
+            return Ok(0);
         }
 
         let mut addr_by_hash: HashMap<String, String> = HashMap::new();
@@ -2910,6 +4000,7 @@ impl AssetIndexDb {
 
         #[derive(Clone)]
         struct MediaRow {
+            source: String,
             rel: String,
             abs_path: String,
             magic: String,
@@ -2923,109 +4014,140 @@ impl AssetIndexDb {
             stream_awb_md5: Option<String>,
         }
 
-        let mut existing: HashMap<String, MediaRow> = HashMap::new();
+        let mut existing: HashMap<(String, String), MediaRow> = HashMap::new();
         {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT relative_path, abs_path, magic, size, mtime_ns, bank_name,
-                            cue_names_json, linked_awb_path, catalog_address, content_md5
+                    "SELECT source, relative_path, abs_path, magic, size, mtime_ns, bank_name,
+                            cue_names_json, linked_awb_path, catalog_address, content_md5, stream_awb_md5
                      FROM media_file
-                     WHERE installation_id = ?1 AND source = ?2",
+                     WHERE installation_id = ?1",
                 )
                 .map_err(map_sql_err)?;
             let rows = stmt
-                .query_map(params![installation_id, source], |r| {
+                .query_map(params![installation_id], |r| {
                     Ok(MediaRow {
-                        rel: r.get(0)?,
-                        abs_path: r.get(1)?,
-                        magic: r.get(2)?,
-                        size: r.get(3)?,
-                        mtime_ns: r.get(4)?,
-                        bank_name: r.get(5)?,
-                        cue_names_json: r.get(6)?,
-                        linked_awb_path: r.get(7)?,
-                        catalog_address: r.get(8)?,
-                        content_md5: r.get(9)?,
-                        stream_awb_md5: None,
+                        source: r.get(0)?,
+                        rel: r.get(1)?,
+                        abs_path: r.get(2)?,
+                        magic: r.get(3)?,
+                        size: r.get(4)?,
+                        mtime_ns: r.get(5)?,
+                        bank_name: r.get(6)?,
+                        cue_names_json: r.get(7)?,
+                        linked_awb_path: r.get(8)?,
+                        catalog_address: r.get(9)?,
+                        content_md5: r.get(10)?,
+                        stream_awb_md5: r.get(11)?,
                     })
                 })
                 .map_err(map_sql_err)?;
             for item in rows {
                 let row = item.map_err(map_sql_err)?;
-                existing.insert(row.rel.clone(), row);
+                existing.insert((row.source.clone(), row.rel.clone()), row);
+            }
+        }
+
+        // Seed `awb_by_md5` with existing AWB records across all sources for cross-directory pairing
+        let mut awb_by_md5: HashMap<String, String> = HashMap::new();
+        for prev in existing.values() {
+            if prev.magic == "AFS2" && Path::new(&prev.abs_path).is_file() {
+                if let Some(m) = &prev.content_md5 {
+                    awb_by_md5.insert(m.clone(), prev.abs_path.clone());
+                }
             }
         }
 
         let mut rows_to_upsert: Vec<MediaRow> = Vec::new();
-        let mut awb_by_md5: HashMap<String, String> = HashMap::new();
+        let mut seen_per_source: HashMap<String, HashSet<String>> = HashMap::new();
 
-        for entry in fs::read_dir(sound_dir)?.flatten() {
-            let p = entry.path();
-            if !p.is_file() {
-                continue;
-            }
-            let Ok(md) = fs::metadata(&p) else {
-                continue;
-            };
-            let fsize = md.len() as i64;
-            let mtime_ns = md
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos() as i64)
-                .unwrap_or(0);
-            let rel = entry.file_name().to_string_lossy().replace('\\', "/");
-            let cat_addr = addr_by_hash.get(&rel.to_ascii_uppercase()).cloned();
+        for (source, root_dir) in &valid_dirs {
+            let src_str = (*source).to_string();
+            let seen_rels = seen_per_source.entry(src_str.clone()).or_default();
+            let files = walk_files_recursive(root_dir);
+            for p in files {
+                let Ok(md) = fs::metadata(&p) else {
+                    continue;
+                };
+                let fsize = md.len() as i64;
+                let mtime_ns = md
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos() as i64)
+                    .unwrap_or(0);
+                let rel = p
+                    .strip_prefix(root_dir)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                seen_rels.insert(rel.clone());
+                let base_upper = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_ascii_uppercase())
+                    .unwrap_or_else(|| rel.to_ascii_uppercase());
+                let cat_addr = addr_by_hash.get(&base_upper).cloned();
 
-            if let Some(prev) = existing.get(&rel) {
-                if prev.size == fsize && prev.mtime_ns == mtime_ns {
-                    let mut reused = prev.clone();
-                    reused.abs_path = p.to_string_lossy().into_owned();
-                    if reused.catalog_address.is_none() {
-                        reused.catalog_address = cat_addr;
-                    }
-                    if reused.magic == "AFS2" {
-                        if let Some(m) = &reused.content_md5 {
-                            awb_by_md5.insert(m.clone(), reused.abs_path.clone());
+                if let Some(prev) = existing.get(&(src_str.clone(), rel.clone())) {
+                    if prev.size == fsize && prev.mtime_ns == mtime_ns {
+                        let mut reused = prev.clone();
+                        reused.abs_path = p.to_string_lossy().into_owned();
+                        if reused.catalog_address.is_none() {
+                            reused.catalog_address = cat_addr;
                         }
+                        if reused.magic == "AFS2" {
+                            if let Some(m) = &reused.content_md5 {
+                                awb_by_md5.insert(m.clone(), reused.abs_path.clone());
+                            }
+                        } else if reused.magic == "@UTF"
+                            && reused.linked_awb_path.is_none()
+                            && reused.stream_awb_md5.is_none()
+                        {
+                            // Lightweight re-parse only for legacy rows that lacked `stream_awb_md5`
+                            if let Ok(info) = inspect_media_file(&p, false) {
+                                reused.stream_awb_md5 =
+                                    info.acb.and_then(|a| a.stream_awb_md5);
+                            }
+                        }
+                        rows_to_upsert.push(reused);
+                        continue;
                     }
-                    rows_to_upsert.push(reused);
+                }
+
+                let Ok(info) = inspect_media_file(&p, true) else {
+                    continue;
+                };
+                if info.kind == CriKind::Unknown {
                     continue;
                 }
-            }
-
-            let Ok(info) = inspect_media_file(&p, true) else {
-                continue;
-            };
-            if info.kind == CriKind::Unknown {
-                continue;
-            }
-            if let Some(m) = &info.awb_md5 {
-                awb_by_md5.insert(m.clone(), info.path.clone());
-            }
-            let bank_name = info.acb.as_ref().and_then(|a| a.bank_name.clone());
-            let cue_names_json = info.acb.as_ref().and_then(|a| {
-                if a.cue_names.is_empty() {
-                    None
-                } else {
-                    serde_json::to_string(&a.cue_names).ok()
+                if let Some(m) = &info.awb_md5 {
+                    awb_by_md5.insert(m.clone(), info.path.clone());
                 }
-            });
-            let stream_awb_md5 = info.acb.as_ref().and_then(|a| a.stream_awb_md5.clone());
-            rows_to_upsert.push(MediaRow {
-                rel,
-                abs_path: info.path,
-                magic: info.magic,
-                size: fsize,
-                mtime_ns,
-                bank_name,
-                cue_names_json,
-                linked_awb_path: None,
-                catalog_address: cat_addr,
-                content_md5: info.awb_md5,
-                stream_awb_md5,
-            });
+                let bank_name = info.acb.as_ref().and_then(|a| a.bank_name.clone());
+                let cue_names_json = info.acb.as_ref().and_then(|a| {
+                    if a.cue_names.is_empty() {
+                        None
+                    } else {
+                        serde_json::to_string(&a.cue_names).ok()
+                    }
+                });
+                let stream_awb_md5 = info.acb.as_ref().and_then(|a| a.stream_awb_md5.clone());
+                rows_to_upsert.push(MediaRow {
+                    source: src_str.clone(),
+                    rel,
+                    abs_path: info.path,
+                    magic: info.magic,
+                    size: fsize,
+                    mtime_ns,
+                    bank_name,
+                    cue_names_json,
+                    linked_awb_path: None,
+                    catalog_address: cat_addr,
+                    content_md5: info.awb_md5,
+                    stream_awb_md5,
+                });
+            }
         }
 
         for row in &mut rows_to_upsert {
@@ -3037,56 +4159,77 @@ impl AssetIndexDb {
         }
 
         let tx = self.conn.transaction().map_err(map_sql_err)?;
-        let mut stmt = tx
-            .prepare(
-                "INSERT INTO media_file(installation_id, source, relative_path, abs_path, magic, size, mtime_ns,
-                                        bank_name, cue_names_json, linked_awb_path, catalog_address, content_md5)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                 ON CONFLICT(installation_id, source, relative_path) DO UPDATE SET
-                    abs_path = excluded.abs_path,
-                    magic = excluded.magic,
-                    size = excluded.size,
-                    mtime_ns = excluded.mtime_ns,
-                    bank_name = COALESCE(excluded.bank_name, media_file.bank_name),
-                    cue_names_json = COALESCE(excluded.cue_names_json, media_file.cue_names_json),
-                    linked_awb_path = COALESCE(excluded.linked_awb_path, media_file.linked_awb_path),
-                    catalog_address = COALESCE(excluded.catalog_address, media_file.catalog_address),
-                    content_md5 = COALESCE(excluded.content_md5, media_file.content_md5)",
-            )
-            .map_err(map_sql_err)?;
-        for r in &rows_to_upsert {
-            stmt.execute(params![
-                installation_id,
-                source,
-                r.rel,
-                r.abs_path,
-                r.magic,
-                r.size,
-                r.mtime_ns,
-                r.bank_name,
-                r.cue_names_json,
-                r.linked_awb_path,
-                r.catalog_address,
-                r.content_md5,
-            ])
-            .map_err(map_sql_err)?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO media_file(installation_id, source, relative_path, abs_path, magic, size, mtime_ns,
+                                            bank_name, cue_names_json, linked_awb_path, catalog_address, content_md5, stream_awb_md5)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                     ON CONFLICT(installation_id, source, relative_path) DO UPDATE SET
+                        abs_path = excluded.abs_path,
+                        magic = excluded.magic,
+                        size = excluded.size,
+                        mtime_ns = excluded.mtime_ns,
+                        bank_name = COALESCE(excluded.bank_name, media_file.bank_name),
+                        cue_names_json = COALESCE(excluded.cue_names_json, media_file.cue_names_json),
+                        linked_awb_path = COALESCE(excluded.linked_awb_path, media_file.linked_awb_path),
+                        catalog_address = COALESCE(excluded.catalog_address, media_file.catalog_address),
+                        content_md5 = COALESCE(excluded.content_md5, media_file.content_md5),
+                        stream_awb_md5 = COALESCE(excluded.stream_awb_md5, media_file.stream_awb_md5)",
+                )
+                .map_err(map_sql_err)?;
+            for r in &rows_to_upsert {
+                stmt.execute(params![
+                    installation_id,
+                    r.source,
+                    r.rel,
+                    r.abs_path,
+                    r.magic,
+                    r.size,
+                    r.mtime_ns,
+                    r.bank_name,
+                    r.cue_names_json,
+                    r.linked_awb_path,
+                    r.catalog_address,
+                    r.content_md5,
+                    r.stream_awb_md5,
+                ])
+                .map_err(map_sql_err)?;
+            }
         }
-        drop(stmt);
+
+        // Prune vanished Sound files for scanned sources
+        {
+            let mut del = tx
+                .prepare(
+                    "DELETE FROM media_file WHERE installation_id = ?1 AND source = ?2 AND relative_path = ?3",
+                )
+                .map_err(map_sql_err)?;
+            for (src, rel) in existing.keys() {
+                if let Some(seen) = seen_per_source.get(src) {
+                    if !seen.contains(rel) {
+                        let _ = del.execute(params![installation_id, src, rel]);
+                    }
+                }
+            }
+        }
         tx.commit().map_err(map_sql_err)?;
         Ok(rows_to_upsert.len())
     }
 
-    /// Lookup an L2 derived cache entry and touch `last_access`.
+    /// Lookup an L2 derived cache entry (checking `L2_PARSER_REVISION`) and touch `last_access`.
     pub fn get_derived_cache(
         &mut self,
         cache_key: &str,
         expected_dep_fp: Option<&str>,
-    ) -> AssetResult<Option<(Option<String>, Option<serde_json::Value>)>> {
+    ) -> AssetResult<Option<DerivedCacheEntry>> {
         let row: Option<(Option<String>, Option<String>, Option<String>)> = self
             .conn
             .query_row(
-                "SELECT location, dep_fingerprint, metadata_json FROM derived_cache WHERE cache_key = ?1",
-                params![cache_key],
+                "SELECT location, dep_fingerprint, metadata_json
+                 FROM derived_cache
+                 WHERE cache_key = ?1 AND revision = ?2",
+                params![cache_key, L2_PARSER_REVISION],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
@@ -3101,6 +4244,12 @@ impl AssetIndexDb {
         }
         if let Some(p) = &loc {
             if !Path::new(p).is_file() {
+                if !self.read_only {
+                    let _ = self.conn.execute(
+                        "DELETE FROM derived_cache WHERE cache_key = ?1",
+                        params![cache_key],
+                    );
+                }
                 return Ok(None);
             }
         }
@@ -3115,6 +4264,7 @@ impl AssetIndexDb {
     }
 
     /// Store an L2 derived cache entry and enforce LRU byte cap.
+    #[allow(clippy::too_many_arguments)]
     pub fn put_derived_cache(
         &mut self,
         cache_key: &str,
@@ -3129,6 +4279,11 @@ impl AssetIndexDb {
         let now = utc_now_iso();
         let loc_str = location.map(|p| p.to_string_lossy().into_owned());
         let meta_str = metadata.map(|m| m.to_string());
+        let effective_size = if size == 0 {
+            meta_str.as_ref().map(|s| s.len() as u64).unwrap_or(0)
+        } else {
+            size
+        };
         self.conn
             .execute(
                 "INSERT INTO derived_cache(cache_key, kind, revision, dep_fingerprint, location, size, last_access, metadata_json)
@@ -3144,10 +4299,10 @@ impl AssetIndexDb {
                 params![
                     cache_key,
                     kind,
-                    crate::schema::L2_PARSER_REVISION,
+                    L2_PARSER_REVISION,
                     dep_fingerprint,
                     loc_str,
-                    size as i64,
+                    effective_size as i64,
                     now,
                     meta_str,
                 ],
@@ -3155,6 +4310,36 @@ impl AssetIndexDb {
             .map_err(map_sql_err)?;
         self.prune_derived_cache_lru(max_total_bytes)?;
         Ok(())
+    }
+
+    pub fn invalidate_derived_by_dependency(&mut self, dep_fingerprint: &str) -> AssetResult<usize> {
+        self.ensure_writable()?;
+        let mut locs: Vec<String> = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT location FROM derived_cache WHERE dep_fingerprint = ?1 AND location IS NOT NULL",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![dep_fingerprint], |r| r.get::<_, String>(0))
+                .map_err(map_sql_err)?;
+            for item in rows {
+                locs.push(item.map_err(map_sql_err)?);
+            }
+        }
+        for p in locs {
+            let _ = fs::remove_file(p);
+        }
+        let removed = self
+            .conn
+            .execute(
+                "DELETE FROM derived_cache WHERE dep_fingerprint = ?1",
+                params![dep_fingerprint],
+            )
+            .map_err(map_sql_err)?;
+        Ok(removed)
     }
 
     pub fn prune_derived_cache_lru(&mut self, max_total_bytes: u64) -> AssetResult<usize> {
@@ -3215,7 +4400,7 @@ impl AssetIndexDb {
         &self,
         version_id: i64,
         bundle_file: &str,
-    ) -> AssetResult<Option<(i64, String, Option<String>, u64, u32, Availability)>> {
+    ) -> AssetResult<Option<BundleVersionLookup>> {
         self.conn
             .query_row(
                 "SELECT vb.bundle_id, vb.logical_name, b.content_hash, b.size, b.crc, vb.availability
@@ -3247,7 +4432,50 @@ fn escape_like(s: &str) -> String {
         .replace('_', "\\_")
 }
 
-fn file_stamp(path: &Path) -> Option<(u64, i128)> {
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn sha256_file_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut f = fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().to_vec())
+}
+
+fn walk_files_recursive(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file() {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
     let md = fs::metadata(path).ok()?;
     let mtime = md
         .modified()
@@ -3386,6 +4614,216 @@ mod tests {
                 }
             }
         }
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keyset_pagination_works_for_bundles_objects_and_media_without_loops() {
+        let dir = std::env::temp_dir().join(format!(
+            "hbr_asset_index_all_kinds_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("asset_index.sqlite");
+
+        let db = AssetIndexDb::open_rw(&db_path).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO version(id, source, catalog_source, catalog_digest, possibly_stale, created_at)
+                 VALUES(1, 'global', 'installed', 'dig1', 0, '2026-12-11T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        // Add SortingGroup (class_id 210, outside 35-class hardcoded list) to type_dict
+        db.conn
+            .execute("INSERT OR IGNORE INTO type_dict(name, class_id) VALUES('SortingGroup', 210)", [])
+            .unwrap();
+
+        for (idx, bname) in ["zeta.bundle", "alpha.bundle", "mid.bundle", "beta.bundle"]
+            .iter()
+            .enumerate()
+        {
+            let bid = (idx + 1) as i64;
+            let ident = vec![bid as u8; 32];
+            db.conn
+                .execute(
+                    "INSERT INTO bundle(id, identity, bundle_name, status, parser_revision) VALUES(?1, ?2, ?3, 'indexed', 1)",
+                    params![bid, ident, bname],
+                )
+                .unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO version_bundle(version_id, bundle_id, logical_name, bundle_file, availability)
+                     VALUES(1, ?1, ?2, ?2, 'installed')",
+                    params![bid, bname],
+                )
+                .unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO serialized_file(id, bundle_id, internal_name) VALUES(?1, ?1, ?2)",
+                    params![bid, format!("CAB-{bid}")],
+                )
+                .unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO object(file_id, path_id, class_id, byte_offset, byte_size) VALUES(?1, ?2, 210, 0, 16)",
+                    params![bid, bid * 100],
+                )
+                .unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO media_file(installation_id, source, relative_path, abs_path, magic, size, mtime_ns, bank_name)
+                     VALUES('inst1', 'install', ?1, ?1, '@UTF', 100, 1, ?2)",
+                    params![format!("F{bid}"), format!("Bank_{bname}")],
+                )
+                .unwrap();
+        }
+
+        for kind in [QueryKind::Bundles, QueryKind::Objects, QueryKind::Media] {
+            for sort in [SortOrder::IdAsc, SortOrder::KeyAsc, SortOrder::KeyDesc] {
+                let mut collected = Vec::new();
+                let mut cursor: Option<String> = None;
+                let mut guard = 0usize;
+                loop {
+                    guard += 1;
+                    assert!(guard <= 10, "infinite pagination loop for {kind:?} {sort:?}");
+                    let page = db
+                        .query(&AssetQuery {
+                            kind,
+                            version_id: Some(1),
+                            sort,
+                            cursor: cursor.clone(),
+                            limit: 2,
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    collected.extend(page.items.into_iter().map(|i| (i.id, i.key)));
+                    if page.next_cursor.is_none() {
+                        break;
+                    }
+                    cursor = page.next_cursor;
+                }
+                assert_eq!(collected.len(), 4, "mismatch for {kind:?} {sort:?}");
+            }
+        }
+
+        // Verify type_dict lookup for SortingGroup AND empty page for unknown asset_type
+        let sg = db
+            .query(&AssetQuery {
+                kind: QueryKind::Objects,
+                asset_type: Some("SortingGroup".to_string()),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(sg.items.len(), 4);
+        assert_eq!(sg.items[0].asset_type.as_deref(), Some("SortingGroup"));
+
+        let unknown = db
+            .query(&AssetQuery {
+                kind: QueryKind::Objects,
+                asset_type: Some("NonExistentUnityClass".to_string()),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(unknown.items.is_empty());
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_prunes_orphaned_local_files_and_bundles() {
+        let dir = std::env::temp_dir().join(format!("hbr_asset_index_gc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("asset_index.sqlite");
+
+        let mut db = AssetIndexDb::open_rw(&db_path).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO bundle(id, identity, bundle_name, status) VALUES(1, ?1, 'orphan.bundle', 'indexed')",
+                params![vec![9u8; 32]],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO local_file(installation_id, bundle_id, source, relative_path, abs_path)
+                 VALUES('i1', 1, 'install', 'orphan.bundle', 'orphan.bundle')",
+                [],
+            )
+            .unwrap();
+        let removed = db.gc_unreachable_bundles().unwrap();
+        assert_eq!(removed, 1);
+        let lf_cnt: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM local_file", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(lf_cnt, 0);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_v1_catalog_snapshot_atomically_to_v2() {
+        let dir = std::env::temp_dir().join(format!("hbr_asset_index_mig_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("asset_index.sqlite");
+
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta(key, value) VALUES('schema_version', '1');
+                 CREATE TABLE version(
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     source TEXT NOT NULL,
+                     asset_hash TEXT,
+                     asset_version TEXT,
+                     catalog_source TEXT NOT NULL,
+                     catalog_digest TEXT NOT NULL,
+                     build_id TEXT,
+                     possibly_stale INTEGER NOT NULL DEFAULT 0,
+                     stale_reason TEXT,
+                     locator_id TEXT,
+                     build_result_hash TEXT,
+                     created_at TEXT NOT NULL
+                 );
+                 INSERT INTO version(id, source, catalog_source, catalog_digest, created_at)
+                 VALUES(1, 'global', 'installed', 'dig1', '2026-01-01T00:00:00Z');
+                 CREATE TABLE catalog_snapshot(
+                     version_id INTEGER PRIMARY KEY REFERENCES version(id) ON DELETE CASCADE,
+                     catalog_digest TEXT NOT NULL,
+                     raw_size INTEGER,
+                     compressed_bytes BLOB NOT NULL,
+                     created_at TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(b"test").unwrap();
+            let zbytes = enc.finish().unwrap();
+            raw.execute(
+                "INSERT INTO catalog_snapshot(version_id, catalog_digest, raw_size, compressed_bytes, created_at)
+                 VALUES(1, 'dig1', 4, ?1, '2026-01-01T00:00:00Z')",
+                params![zbytes],
+            )
+            .unwrap();
+        }
+
+        let db = AssetIndexDb::open_rw(&db_path).unwrap();
+        assert_eq!(db.index_status().unwrap().schema_version, 2);
+        let ver_str: String = db
+            .conn
+            .query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver_str, "2");
+        let snap = db.load_catalog_snapshot(1).unwrap();
+        assert_eq!(snap.as_deref(), Some(b"test".as_slice()));
         drop(db);
         let _ = fs::remove_dir_all(&dir);
     }

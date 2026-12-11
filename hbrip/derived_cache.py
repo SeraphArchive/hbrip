@@ -45,9 +45,16 @@ def make_cache_key(
 class DerivedCacheStore:
     """SQLite-indexed L2 cache with optional on-disk blob storage and LRU pruning."""
 
-    def __init__(self, db: AssetIndexDB, blob_root: str | pathlib.Path | None = None):
+    def __init__(
+        self,
+        db: AssetIndexDB,
+        blob_root: str | pathlib.Path | None = None,
+        *,
+        max_bytes: int | None = None,
+    ):
         self.db = db
         self.blob_root = pathlib.Path(blob_root) if blob_root is not None else None
+        self.max_bytes = int(max_bytes) if max_bytes is not None else None
         if self.blob_root is not None:
             self.blob_root.mkdir(parents=True, exist_ok=True)
 
@@ -60,8 +67,13 @@ class DerivedCacheStore:
         payload_bytes: bytes | None = None,
         metadata: dict[str, Any] | None = None,
         revision: int = L2_PARSER_REVISION,
+        max_bytes: int | None = None,
     ) -> dict:
-        """Store an L2 entry (metadata JSON and/or on-disk blob) and update LRU timestamp."""
+        """Store an L2 entry (metadata JSON and/or on-disk blob) and update LRU timestamp.
+
+        Enforces LRU eviction automatically when ``max_bytes`` is configured on
+        either this call or the :class:`DerivedCacheStore` instance.
+        """
         now = utc_now_iso()
         location: str | None = None
         size = 0
@@ -95,6 +107,9 @@ class DerivedCacheStore:
                 """,
                 (cache_key, kind, revision, dep_fingerprint, location, size, now, meta_json),
             )
+        eff_max = self.max_bytes if max_bytes is None else int(max_bytes)
+        if eff_max is not None and eff_max >= 0:
+            self.evict_lru(eff_max)
         return {
             "cache_key": cache_key,
             "kind": kind,
@@ -157,12 +172,16 @@ class DerivedCacheStore:
             )
             return cur.rowcount
 
+    def evict_lru(self, max_bytes: int, *, kind: str | None = None) -> dict:
+        """Evict least-recently-accessed L2 entries until total size <= ``max_bytes``."""
+        return self.prune_lru(max_bytes, kind=kind)
+
     def prune_lru(self, max_bytes: int, *, kind: str | None = None) -> dict:
         """Evict least-recently-accessed L2 entries until total size <= ``max_bytes``."""
         clauses = "WHERE kind = ?" if kind else ""
         params = [kind] if kind else []
         rows = self.db.con.execute(
-            f"SELECT cache_key, location, size FROM derived_cache {clauses} ORDER BY last_access ASC",
+            f"SELECT cache_key, location, size FROM derived_cache {clauses} ORDER BY last_access ASC, rowid ASC",
             params,
         ).fetchall()
         total = sum(int(r["size"]) for r in rows)

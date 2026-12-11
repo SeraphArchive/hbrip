@@ -2,7 +2,9 @@
 //! Dencho, and HbrStory Editor processes (03 §6).
 //!
 //! Read-only clients do NOT acquire this lock and open consistent SQLite WAL
-//! snapshots directly.
+//! snapshots directly. Stale locks left behind by crashed processes are
+//! recovered immediately via OS PID-liveness checks rather than blocking for
+//! hours.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -33,17 +35,13 @@ impl SingleWriterLock {
             {
                 Ok(mut f) => {
                     let _ = writeln!(f, "{pid}");
+                    let _ = f.flush();
                     return Ok(Self { lock_path });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // Check if lock file is stale (older than 12 hours or same PID after crash)
-                    if let Ok(meta) = fs::metadata(&lock_path) {
-                        if let Ok(modified) = meta.modified() {
-                            if modified.elapsed().unwrap_or_default() > Duration::from_secs(43200) {
-                                let _ = fs::remove_file(&lock_path);
-                                continue;
-                            }
-                        }
+                    if is_stale_lock(&lock_path) {
+                        let _ = fs::remove_file(&lock_path);
+                        continue;
                     }
                     if start.elapsed() >= timeout {
                         return Err(AssetError::conflict(format!(
@@ -63,5 +61,84 @@ impl SingleWriterLock {
 impl Drop for SingleWriterLock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+fn is_stale_lock(lock_path: &Path) -> bool {
+    if let Ok(content) = fs::read_to_string(lock_path) {
+        if let Some(first_line) = content.lines().next() {
+            if let Ok(owner_pid) = first_line.trim().parse::<u32>() {
+                if owner_pid != 0 && owner_pid != std::process::id() {
+                    return !is_pid_alive(owner_pid);
+                }
+            }
+        }
+    }
+    // Fallback safety valve if lock file has unreadable/empty contents for > 12h
+    if let Ok(meta) = fs::metadata(lock_path) {
+        if let Ok(modified) = meta.modified() {
+            if modified.elapsed().unwrap_or_default() > Duration::from_secs(43200) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    const STILL_ACTIVE: u32 = 259;
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        // Access denied means the process exists under another user/elevation
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    let mut exit_code: u32 = 0;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+    unsafe { CloseHandle(handle) };
+    ok != 0 && exit_code == STILL_ACTIVE
+}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let rc = unsafe { kill(pid as i32, 0) };
+    if rc == 0 {
+        return true;
+    }
+    // EPERM (1) means process exists but belongs to another user
+    std::io::Error::last_os_error().raw_os_error() == Some(1)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn is_pid_alive(_pid: u32) -> bool {
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovers_stale_lock_from_dead_pid() {
+        let dir = std::env::temp_dir().join(format!("hbr_lock_stale_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("test.sqlite");
+        let lock_file = PathBuf::from(format!("{}.writer.lock", db.display()));
+        // Write a guaranteed non-existent PID
+        fs::write(&lock_file, "4294967290\n").unwrap();
+
+        let guard = SingleWriterLock::acquire(&db, Duration::from_millis(200)).unwrap();
+        drop(guard);
+        assert!(!lock_file.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

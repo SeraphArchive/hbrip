@@ -20,7 +20,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub const PROTOCOL_VERSION: &str = "1.0";
 pub const INDEX_SCHEMA_VERSION: u32 = 2;
-pub const DEFAULT_GLOBAL_CDN_BASE: &str = "https://heaven-burns-red-assets-ap.akamaized.net";
+pub const DEFAULT_GLOBAL_CDN_BASE: &str = "https://heaven-burns-red-assets-ap.akamaized.net/prod/assets";
 
 /// Serialize signed 64-bit integers as decimal strings for JS/JSON-RPC safety.
 pub mod i64_as_string {
@@ -344,7 +344,7 @@ impl CatalogSource {
 }
 
 /// Read-only runtime asset version state supplied by caller, CLI, or Runtime Host.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_asset_hash: Option<String>,
@@ -356,6 +356,18 @@ pub struct AssetState {
     pub channel: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_id: Option<String>,
+}
+
+impl Default for AssetState {
+    fn default() -> Self {
+        Self {
+            local_asset_hash: None,
+            local_asset_version: None,
+            local_unity_version: None,
+            channel: default_channel(),
+            build_id: None,
+        }
+    }
 }
 
 fn default_channel() -> String {
@@ -410,6 +422,10 @@ pub struct AssetRef {
     pub object: Option<ObjectKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location_ordinal: Option<usize>,
 }
 
 impl AssetRef {
@@ -421,6 +437,8 @@ impl AssetRef {
             bundle_file: None,
             object: None,
             media_path: None,
+            internal_id: None,
+            location_ordinal: None,
         }
     }
 
@@ -432,6 +450,8 @@ impl AssetRef {
             bundle_file: Some(bundle_file.into()),
             object: None,
             media_path: None,
+            internal_id: None,
+            location_ordinal: None,
         }
     }
 
@@ -443,6 +463,8 @@ impl AssetRef {
             bundle_file: Some(object.bundle_file.clone()),
             object: Some(object),
             media_path: None,
+            internal_id: None,
+            location_ordinal: None,
         }
     }
 
@@ -454,39 +476,31 @@ impl AssetRef {
             bundle_file: None,
             object: None,
             media_path: Some(media_path.into()),
+            internal_id: None,
+            location_ordinal: None,
         }
     }
 }
 
 /// Search scope for `AssetQuery`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueryKind {
+    #[default]
     Addresses,
     Bundles,
     Objects,
     Media,
 }
 
-impl Default for QueryKind {
-    fn default() -> Self {
-        Self::Addresses
-    }
-}
-
 /// Sort direction / key for paginated asset queries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SortOrder {
+    #[default]
     IdAsc,
     KeyAsc,
     KeyDesc,
-}
-
-impl Default for SortOrder {
-    fn default() -> Self {
-        Self::IdAsc
-    }
 }
 
 /// Paginated search query across L0 addresses, bundles, L1 objects, or Sound/ media.
@@ -494,6 +508,8 @@ impl Default for SortOrder {
 pub struct AssetQuery {
     #[serde(default)]
     pub kind: QueryKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -609,6 +625,8 @@ pub struct DependencyStatus {
     pub bundle_file: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bundle_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
     pub availability: Availability,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_path: Option<String>,
@@ -630,19 +648,14 @@ pub struct ObjectMetaSummary {
 }
 
 /// Conflict policy when writing exported files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictPolicy {
+    #[default]
     Error,
     Overwrite,
     Skip,
     Rename,
-}
-
-impl Default for ConflictPolicy {
-    fn default() -> Self {
-        Self::Error
-    }
 }
 
 /// Preview request options.
@@ -925,14 +938,19 @@ pub struct ComponentStatus {
     pub note: Option<String>,
 }
 
-/// Current UTC timestamp formatted as RFC 3339 seconds (`YYYY-MM-DDTHH:MM:SSZ`) without external chrono crate.
+/// Current UTC timestamp formatted as RFC 3339 with millisecond precision (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
 pub fn utc_now_iso() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
+    let d = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format_unix_utc(secs)
+        .unwrap_or_default();
+    format_unix_utc_millis(d.as_secs(), d.subsec_millis())
+}
+
+pub fn format_unix_utc_millis(secs: u64, millis: u32) -> String {
+    let base = format_unix_utc(secs);
+    let trimmed = base.strip_suffix('Z').unwrap_or(&base);
+    format!("{trimmed}.{:03}Z", millis % 1000)
 }
 
 pub fn format_unix_utc(secs: u64) -> String {
@@ -1005,5 +1023,15 @@ mod tests {
     fn unix_timestamp_formats_correctly() {
         assert_eq!(format_unix_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_unix_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(
+            format_unix_utc_millis(1_700_000_000, 42),
+            "2023-11-14T22:13:20.042Z"
+        );
+    }
+
+    #[test]
+    fn asset_state_default_uses_global_channel() {
+        let st = AssetState::default();
+        assert_eq!(st.channel, "global");
     }
 }

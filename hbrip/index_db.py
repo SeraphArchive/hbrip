@@ -17,23 +17,34 @@ Design principles:
 """
 from __future__ import annotations
 
+import atexit
+import ctypes
 import dataclasses
 import datetime as _dt
 import fnmatch
 import hashlib
 import json
+import os
 import pathlib
+import shutil
 import sqlite3
+import sys
+import threading
+import time
 import zlib
 from typing import Iterable, Sequence
 
 from .catalog import Catalog, _bundle_file, _is_bundle_location
 from .sources import (
+    AVAILABILITY_CACHED,
+    AVAILABILITY_FETCHED,
+    AVAILABILITY_INSTALLED,
     AVAILABILITY_LOAD_FAILED,
     AVAILABILITY_MISSING,
     AVAILABILITY_REMOTE_ONLY,
     BundleResolutionReport,
     EffectiveCatalogSelection,
+    is_sound_backed_relative_path,
 )
 
 SCHEMA_VERSION = 2
@@ -243,6 +254,7 @@ CREATE TABLE IF NOT EXISTS media_file (
     linked_awb_path TEXT,
     catalog_address TEXT,
     content_md5 TEXT,
+    stream_awb_md5 TEXT,
     UNIQUE (installation_id, source, relative_path)
 );
 
@@ -291,6 +303,8 @@ CREATE INDEX IF NOT EXISTS idx_container_file_target
     ON container_mapping(file_id, target_file_ref, target_path_id);
 CREATE INDEX IF NOT EXISTS idx_dependency_owner
     ON dependency(version_id, owner_bundle_id);
+CREATE INDEX IF NOT EXISTS idx_ext_cab
+    ON external_ref(cab);
 CREATE INDEX IF NOT EXISTS idx_media_bank
     ON media_file(installation_id, bank_name);
 CREATE INDEX IF NOT EXISTS idx_media_md5
@@ -301,7 +315,194 @@ CREATE INDEX IF NOT EXISTS idx_derived_kind_access
 
 
 def utc_now_iso() -> str:
-    return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat()
+    """Current UTC timestamp formatted as RFC 3339 with millisecond precision (`YYYY-MM-DDTHH:MM:SS.mmmZ`)."""
+    now = _dt.datetime.now(_dt.timezone.utc)
+    ms = now.microsecond // 1000
+    return f"{now.strftime('%Y-%m-%dT%H:%M:%S')}.{ms:03d}Z"
+
+
+_STALE_LOCK_FALLBACK_SECS = 43200.0  # 12 hours, matching Rust SingleWriterLock
+_STALE_EMPTY_LOCK_SECS = 5.0
+_WRITER_LOCKS_GUARD = threading.Lock()
+_ACTIVE_WRITER_LOCKS: dict[pathlib.Path, int] = {}
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if process ``pid`` appears alive (cross-platform)."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                err = ctypes.get_last_error()
+                return err == ERROR_ACCESS_DENIED
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return int(exit_code.value) == STILL_ACTIVE
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _cleanup_all_writer_locks() -> None:
+    with _WRITER_LOCKS_GUARD:
+        paths = list(_ACTIVE_WRITER_LOCKS.keys())
+        _ACTIVE_WRITER_LOCKS.clear()
+    for lp in paths:
+        try:
+            lp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+atexit.register(_cleanup_all_writer_locks)
+
+
+class _SingleWriterLock:
+    """Cooperative single-writer lock shared with Rust ``SingleWriterLock`` (``<db>.writer.lock``).
+
+    Uses an in-process refcounted table so multiple RW handles inside the same
+    Python process never self-deadlock while still mutually excluding other
+    OS processes (Python <-> Rust / Python <-> Python).
+    """
+
+    def __init__(self, lock_path: pathlib.Path):
+        self.lock_path = lock_path
+        self._released = False
+
+    @classmethod
+    def acquire(cls, db_path: pathlib.Path, timeout: float = 10.0) -> "_SingleWriterLock":
+        resolved_db = db_path.resolve()
+        lock_path = pathlib.Path(f"{resolved_db}.writer.lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        my_pid = os.getpid()
+
+        while True:
+            with _WRITER_LOCKS_GUARD:
+                if lock_path in _ACTIVE_WRITER_LOCKS:
+                    _ACTIVE_WRITER_LOCKS[lock_path] += 1
+                    return cls(lock_path)
+                try:
+                    fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                except FileExistsError:
+                    fd = None
+                if fd is not None:
+                    try:
+                        os.write(fd, f"{my_pid}\n".encode("ascii"))
+                    finally:
+                        os.close(fd)
+                    _ACTIVE_WRITER_LOCKS[lock_path] = 1
+                    return cls(lock_path)
+
+            # Lock file already exists and is not tracked by this process -> inspect staleness.
+            removed_stale = False
+            try:
+                st = lock_path.stat()
+                age = max(0.0, time.time() - st.st_mtime)
+                raw_txt = ""
+                try:
+                    raw_txt = lock_path.read_text(encoding="ascii", errors="ignore").strip()
+                except OSError:
+                    raw_txt = ""
+
+                holder_pid: int | None = None
+                if raw_txt:
+                    first_tok = raw_txt.splitlines()[0].strip()
+                    if first_tok.isdigit():
+                        holder_pid = int(first_tok)
+
+                is_stale = False
+                if holder_pid is not None:
+                    if holder_pid == my_pid:
+                        # Not in _ACTIVE_WRITER_LOCKS -> leftover file from reused PID / leaked handle
+                        is_stale = True
+                    elif not _is_pid_alive(holder_pid):
+                        is_stale = True
+                elif age >= _STALE_EMPTY_LOCK_SECS:
+                    is_stale = True
+
+                if not is_stale and age >= _STALE_LOCK_FALLBACK_SECS:
+                    is_stale = True
+
+                if is_stale:
+                    try:
+                        lock_path.unlink(missing_ok=True)
+                        removed_stale = True
+                    except OSError:
+                        pass
+            except FileNotFoundError:
+                removed_stale = True
+            except OSError:
+                pass
+
+            if removed_stale:
+                continue
+
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"another hbrip writer holds lock {lock_path} "
+                    "(use read_only=True or wait for the other writer to exit)"
+                )
+            time.sleep(0.025)
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        unlink_now = False
+        with _WRITER_LOCKS_GUARD:
+            cnt = _ACTIVE_WRITER_LOCKS.get(self.lock_path, 0)
+            if cnt <= 1:
+                _ACTIVE_WRITER_LOCKS.pop(self.lock_path, None)
+                unlink_now = cnt >= 1
+            else:
+                _ACTIVE_WRITER_LOCKS[self.lock_path] = cnt - 1
+        if unlink_now:
+            try:
+                self.lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self.release()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _split_sql_statements(sql: str) -> list[str]:
+    """Split a multi-statement SQL string into individual executable statements."""
+    stmts: list[str] = []
+    buf = ""
+    for line in sql.splitlines(keepends=True):
+        buf += line
+        if sqlite3.complete_statement(buf):
+            stmt = buf.strip()
+            if stmt and stmt != ";":
+                stmts.append(stmt)
+            buf = ""
+    rem = buf.strip()
+    if rem and rem != ";":
+        stmts.append(rem)
+    return stmts
 
 
 def normalize_installation_path(path: str | pathlib.Path) -> str:
@@ -345,7 +546,7 @@ class BundleL1Scan:
 @dataclasses.dataclass(frozen=True)
 class PageResult:
     items: list[dict]
-    next_cursor: int | None
+    next_cursor: int | str | None
     limit: int
 
 
@@ -359,33 +560,62 @@ class AssetIndexDB:
         read_only: bool = False,
         wal: bool = True,
         recover_inflight: bool = True,
+        lock_timeout: float = 10.0,
     ):
+        self._is_memory = str(db_path) == ":memory:"
         self.db_path = pathlib.Path(db_path)
         self.read_only = read_only
-        if not read_only:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            self.con = sqlite3.connect(str(self.db_path), timeout=30.0)
-        else:
-            uri = self.db_path.resolve().as_uri() + "?mode=ro"
-            self.con = sqlite3.connect(uri, uri=True, timeout=30.0)
-        self.con.row_factory = sqlite3.Row
-        self.con.execute("PRAGMA foreign_keys = ON")
-        self.con.execute("PRAGMA busy_timeout = 5000")
-        if not read_only:
-            if wal:
+        self.previous_l0_revision: int | None = None
+        self._writer_lock: _SingleWriterLock | None = None
+        self.con: sqlite3.Connection | None = None
+
+        try:
+            if not read_only:
+                if not self._is_memory:
+                    self.db_path.parent.mkdir(parents=True, exist_ok=True)
+                    self._writer_lock = _SingleWriterLock.acquire(self.db_path, timeout=lock_timeout)
+                self.con = sqlite3.connect(str(db_path) if self._is_memory else str(self.db_path), timeout=30.0)
+            else:
+                uri = self.db_path.resolve().as_uri() + "?mode=ro"
+                self.con = sqlite3.connect(uri, uri=True, timeout=30.0)
+            self.con.row_factory = sqlite3.Row
+            self.con.execute("PRAGMA foreign_keys = ON")
+            self.con.execute("PRAGMA busy_timeout = 10000")
+            if read_only:
+                self._validate_schema_version_ro()
+            else:
+                if wal and not self._is_memory:
+                    try:
+                        self.con.execute("PRAGMA journal_mode = WAL")
+                        self.con.execute("PRAGMA wal_autocheckpoint = 1000")
+                        self.con.execute("PRAGMA journal_size_limit = 67108864")
+                    except sqlite3.OperationalError:
+                        pass
+                self.con.execute("PRAGMA synchronous = NORMAL")
+                self.con.execute("PRAGMA temp_store = MEMORY")
+                self._init_schema()
+                if recover_inflight:
+                    self.recover_interrupted_indexing()
+        except Exception:
+            if self.con is not None:
                 try:
-                    self.con.execute("PRAGMA journal_mode = WAL")
-                    self.con.execute("PRAGMA wal_autocheckpoint = 1000")
-                except sqlite3.OperationalError:
+                    self.con.close()
+                except Exception:  # noqa: BLE001
                     pass
-            self.con.execute("PRAGMA synchronous = NORMAL")
-            self.con.execute("PRAGMA temp_store = MEMORY")
-            self._init_schema()
-            if recover_inflight:
-                self.recover_interrupted_indexing()
+                self.con = None
+            if self._writer_lock is not None:
+                self._writer_lock.release()
+                self._writer_lock = None
+            raise
 
     def close(self) -> None:
-        self.con.close()
+        try:
+            if self.con is not None:
+                self.con.close()
+        finally:
+            if self._writer_lock is not None:
+                self._writer_lock.release()
+                self._writer_lock = None
 
     def __enter__(self) -> "AssetIndexDB":
         return self
@@ -393,17 +623,65 @@ class AssetIndexDB:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
-    def _init_schema(self) -> None:
-        with self.con:
-            self.con.executescript(SCHEMA_SQL)
-            self._migrate_catalog_snapshot_columns()
-            self.con.executescript(INDEX_SQL)
+    def _validate_schema_version_ro(self) -> None:
+        has_meta = bool(
             self.con.execute(
-                "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)",
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')"
+            ).fetchone()[0]
+        )
+        if not has_meta:
+            return
+        row = self.con.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        if row is not None:
+            try:
+                existing = int(row["value"])
+            except (TypeError, ValueError) as exc:
+                raise RuntimeError(f"invalid schema_version in meta: {row['value']!r}") from exc
+            if existing > SCHEMA_VERSION:
+                raise RuntimeError(f"unsupported schema_version {existing} > {SCHEMA_VERSION}")
+
+    def _init_schema(self) -> None:
+        # Check existing schema_version and l0_parser_revision BEFORE mutating anything.
+        has_meta = bool(
+            self.con.execute(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')"
+            ).fetchone()[0]
+        )
+        if has_meta:
+            sv_row = self.con.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+            if sv_row is not None:
+                try:
+                    existing = int(sv_row["value"])
+                except (TypeError, ValueError) as exc:
+                    raise RuntimeError(f"invalid schema_version in meta: {sv_row['value']!r}") from exc
+                if existing > SCHEMA_VERSION:
+                    raise RuntimeError(f"unsupported schema_version {existing} > {SCHEMA_VERSION}")
+            l0_row = self.con.execute("SELECT value FROM meta WHERE key = 'l0_parser_revision'").fetchone()
+            if l0_row is not None:
+                try:
+                    self.previous_l0_revision = int(l0_row["value"])
+                except (TypeError, ValueError):
+                    self.previous_l0_revision = None
+
+        # Execute DDL, v1->v2 migration, indexes, and metadata atomically in one transaction.
+        # Never call executescript() here: Python sqlite3.executescript commits implicitly!
+        if self.con.in_transaction:
+            self.con.commit()
+        self.con.execute("BEGIN IMMEDIATE")
+        try:
+            for stmt in _split_sql_statements(SCHEMA_SQL):
+                self.con.execute(stmt)
+            self._migrate_catalog_snapshot_columns()
+            self._migrate_media_file_columns()
+            for stmt in _split_sql_statements(INDEX_SQL):
+                self.con.execute(stmt)
+            self.con.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
             )
+            # Keep any prior l0_parser_revision intact until ingest_l0 actually re-ingests L0 rows.
             self.con.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES('l0_parser_revision', ?)",
+                "INSERT OR IGNORE INTO meta(key, value) VALUES('l0_parser_revision', ?)",
                 (str(L0_PARSER_REVISION),),
             )
             self.con.execute(
@@ -419,6 +697,11 @@ class AssetIndexDB:
                 "INSERT OR IGNORE INTO type_dict(name, class_id) VALUES(?, ?)",
                 [(name, cid) for cid, name in STANDARD_UNITY_CLASS_NAMES.items()],
             )
+            self.con.execute("COMMIT")
+        except Exception:
+            if self.con.in_transaction:
+                self.con.execute("ROLLBACK")
+            raise
 
     def _migrate_catalog_snapshot_columns(self) -> None:
         cols = {
@@ -428,9 +711,9 @@ class AssetIndexDB:
         if not cols:
             return
         if "compressed_bytes" in cols and "raw_blob" not in cols:
-            self.con.executescript(
+            self.con.execute("ALTER TABLE catalog_snapshot RENAME TO catalog_snapshot_legacy")
+            self.con.execute(
                 """
-                ALTER TABLE catalog_snapshot RENAME TO catalog_snapshot_legacy;
                 CREATE TABLE catalog_snapshot (
                     version_id INTEGER PRIMARY KEY REFERENCES version(id) ON DELETE CASCADE,
                     catalog_digest TEXT NOT NULL,
@@ -438,15 +721,27 @@ class AssetIndexDB:
                     raw_size INTEGER,
                     raw_blob BLOB NOT NULL,
                     created_at TEXT NOT NULL
-                );
-                INSERT INTO catalog_snapshot(version_id, catalog_digest, compression, raw_size, raw_blob, created_at)
-                SELECT version_id, catalog_digest, 'zlib', raw_size, compressed_bytes, created_at
-                FROM catalog_snapshot_legacy;
-                DROP TABLE catalog_snapshot_legacy;
+                )
                 """
             )
+            self.con.execute(
+                """
+                INSERT INTO catalog_snapshot(version_id, catalog_digest, compression, raw_size, raw_blob, created_at)
+                SELECT version_id, catalog_digest, 'zlib', raw_size, compressed_bytes, created_at
+                FROM catalog_snapshot_legacy
+                """
+            )
+            self.con.execute("DROP TABLE catalog_snapshot_legacy")
         elif "raw_size" not in cols:
             self.con.execute("ALTER TABLE catalog_snapshot ADD COLUMN raw_size INTEGER")
+
+    def _migrate_media_file_columns(self) -> None:
+        cols = {
+            r["name"]
+            for r in self.con.execute("PRAGMA table_info(media_file)").fetchall()
+        }
+        if cols and "stream_awb_md5" not in cols:
+            self.con.execute("ALTER TABLE media_file ADD COLUMN stream_awb_md5 TEXT")
 
     def recover_interrupted_indexing(self) -> int:
         """Reset bundles left in ``indexing`` state back to ``pending`` after a crash."""
@@ -568,24 +863,46 @@ class AssetIndexDB:
 
             for bfile, rec in resolution.bundles.items():
                 is_local = rec.local_path is not None
+                is_sound = is_sound_backed_relative_path(rec.relative_path)
                 hit = existing_map.get(rec.identity)
                 if hit is not None:
                     bid, status, prev_rev = hit
-                    if status == BUNDLE_STATUS_INDEXED and prev_rev == L1_PARSER_REVISION:
+                    if is_sound:
+                        if status == BUNDLE_STATUS_INDEXED and prev_rev == L1_PARSER_REVISION:
+                            reused_bundles += 1
+                        else:
+                            self.con.execute(
+                                "UPDATE bundle SET status = ?, parser_revision = ?, updated_at = ? WHERE id = ?",
+                                (BUNDLE_STATUS_INDEXED, L1_PARSER_REVISION, now, bid),
+                            )
+                            status = BUNDLE_STATUS_INDEXED
+                            prev_rev = L1_PARSER_REVISION
+                            existing_map[rec.identity] = (bid, status, prev_rev)
+                    elif status == BUNDLE_STATUS_INDEXED and prev_rev == L1_PARSER_REVISION:
                         reused_bundles += 1
                     elif status == BUNDLE_STATUS_INDEXED and prev_rev != L1_PARSER_REVISION:
                         self.con.execute(
                             "UPDATE bundle SET status = ?, updated_at = ? WHERE id = ?",
                             (BUNDLE_STATUS_STALE, now, bid),
                         )
+                        status = BUNDLE_STATUS_STALE
+                        existing_map[rec.identity] = (bid, status, prev_rev)
                         stale_bundles += 1
                     elif status == BUNDLE_STATUS_UNAVAILABLE and is_local:
                         self.con.execute(
                             "UPDATE bundle SET status = ?, updated_at = ? WHERE id = ?",
                             (BUNDLE_STATUS_PENDING, now, bid),
                         )
+                        status = BUNDLE_STATUS_PENDING
+                        existing_map[rec.identity] = (bid, status, prev_rev)
+                    cur_status = status
                 else:
-                    init_status = BUNDLE_STATUS_PENDING if is_local else BUNDLE_STATUS_UNAVAILABLE
+                    if is_sound:
+                        init_status = BUNDLE_STATUS_INDEXED
+                        init_rev = L1_PARSER_REVISION
+                    else:
+                        init_status = BUNDLE_STATUS_PENDING if is_local else BUNDLE_STATUS_UNAVAILABLE
+                        init_rev = 0
                     cur = self.con.execute(
                         """
                         INSERT INTO bundle(identity, bundle_name, content_hash, size, crc, parser_revision, status, updated_at)
@@ -597,24 +914,32 @@ class AssetIndexDB:
                             rec.catalog_hash,
                             rec.catalog_size,
                             rec.catalog_crc,
-                            0,
+                            init_rev,
                             init_status,
                             now,
                         ),
                     )
                     bid = int(cur.lastrowid)
-                    existing_map[rec.identity] = (bid, init_status, 0)
+                    existing_map[rec.identity] = (bid, init_status, init_rev)
+                    cur_status = init_status
                     new_bundles += 1
 
                 bundle_id_by_file[bfile] = bid
                 listed_int = None if rec.listed_local is None else (1 if rec.listed_local else 0)
+                eff_availability = rec.availability
+                if (
+                    not is_sound
+                    and cur_status == BUNDLE_STATUS_FAILED
+                    and rec.availability in (AVAILABILITY_INSTALLED, AVAILABILITY_CACHED, AVAILABILITY_FETCHED)
+                ):
+                    eff_availability = AVAILABILITY_LOAD_FAILED
                 vb_rows.append((
                     version_id,
                     bid,
                     rec.logical_name,
                     bfile,
                     rec.internal_id,
-                    rec.availability,
+                    eff_availability,
                     listed_int,
                 ))
                 if rec.local_path is not None and rec.source_kind is not None:
@@ -638,7 +963,9 @@ class AssetIndexDB:
                     bundle_file = excluded.bundle_file,
                     internal_id = excluded.internal_id,
                     availability = CASE
-                        WHEN version_bundle.availability = 'load_failed' AND excluded.availability IN ('installed','cached','fetched')
+                        WHEN version_bundle.availability = 'load_failed'
+                             AND excluded.availability IN ('installed','cached','fetched')
+                             AND (SELECT b.status FROM bundle b WHERE b.id = version_bundle.bundle_id) = 'failed'
                         THEN 'load_failed'
                         ELSE excluded.availability
                     END,
@@ -661,8 +988,46 @@ class AssetIndexDB:
                     lf_rows,
                 )
 
-            # Populate asset_address & dependency only for a newly inserted version
+            # Populate asset_address & dependency for a new version OR when L0_PARSER_REVISION bumped
+            ver_l0_key = f"version:{version_id}:l0_parser_revision"
+            reingest_l0 = False
             if existing_ver is None:
+                populate_l0 = True
+            else:
+                v_rev_row = self.con.execute(
+                    "SELECT value FROM meta WHERE key = ?",
+                    (ver_l0_key,),
+                ).fetchone()
+                if v_rev_row is not None:
+                    try:
+                        stored_l0_rev: int | None = int(v_rev_row["value"])
+                    except (TypeError, ValueError):
+                        stored_l0_rev = None
+                else:
+                    stored_l0_rev = self.previous_l0_revision
+                    if stored_l0_rev is None:
+                        m_row = self.con.execute(
+                            "SELECT value FROM meta WHERE key = 'l0_parser_revision'"
+                        ).fetchone()
+                        if m_row is not None:
+                            try:
+                                stored_l0_rev = int(m_row["value"])
+                            except (TypeError, ValueError):
+                                stored_l0_rev = None
+                existing_addr_cnt = int(
+                    self.con.execute(
+                        "SELECT COUNT(*) FROM asset_address WHERE version_id = ?",
+                        (version_id,),
+                    ).fetchone()[0]
+                )
+                l0_rev_changed = stored_l0_rev is not None and stored_l0_rev != L0_PARSER_REVISION
+                populate_l0 = l0_rev_changed or existing_addr_cnt == 0
+                if populate_l0:
+                    reingest_l0 = True
+                    self.con.execute("DELETE FROM asset_address WHERE version_id = ?", (version_id,))
+                    self.con.execute("DELETE FROM dependency WHERE version_id = ?", (version_id,))
+
+            if populate_l0:
                 type_cache: dict[str, int] = {
                     r["name"]: int(r["id"])
                     for r in self.con.execute("SELECT id, name FROM type_dict")
@@ -739,9 +1104,19 @@ class AssetIndexDB:
                             (version_id, selection.catalog_digest, "zlib", len(raw_bytes), compressed, now),
                         )
 
+            self.con.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+                (ver_l0_key, str(L0_PARSER_REVISION)),
+            )
+            self.con.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('l0_parser_revision', ?)",
+                (str(L0_PARSER_REVISION),),
+            )
+
         return {
             "version_id": version_id,
             "existing_version": existing_ver is not None,
+            "l0_reingested": reingest_l0,
             "total_bundles": len(resolution.bundles),
             "new_bundles": new_bundles,
             "reused_indexed_bundles": reused_bundles,
@@ -750,6 +1125,8 @@ class AssetIndexDB:
             "possibly_stale": selection.possibly_stale,
             "catalog_source": selection.catalog_source,
             "asset_hash": selection.asset_hash,
+            "local_assets_error": resolution.local_assets.error,
+            "discrepancies": [dataclasses.asdict(d) for d in resolution.discrepancies],
         }
 
     # ------------------------------------------------------------------
@@ -919,6 +1296,38 @@ class AssetIndexDB:
                     "UPDATE local_file SET verified_digest = ? WHERE id = ?",
                     (verified_digest, local_file_id),
                 )
+            # Restore availability from 'load_failed' (or 'missing') once L1 succeeds
+            lf_row = None
+            if local_file_id is not None:
+                lf_row = self.con.execute(
+                    "SELECT source FROM local_file WHERE id = ?",
+                    (local_file_id,),
+                ).fetchone()
+            if lf_row is None:
+                lf_row = self.con.execute(
+                    """
+                    SELECT source FROM local_file
+                    WHERE bundle_id = ?
+                    ORDER BY CASE source WHEN 'install' THEN 0 WHEN 'cache' THEN 1 ELSE 2 END
+                    LIMIT 1
+                    """,
+                    (bundle_id,),
+                ).fetchone()
+            if lf_row is not None:
+                src = lf_row["source"]
+                restored_avail = (
+                    AVAILABILITY_INSTALLED
+                    if src == "install"
+                    else (AVAILABILITY_CACHED if src == "cache" else AVAILABILITY_FETCHED)
+                )
+                self.con.execute(
+                    """
+                    UPDATE version_bundle
+                    SET availability = ?
+                    WHERE bundle_id = ? AND availability IN (?, ?)
+                    """,
+                    (restored_avail, bundle_id, AVAILABILITY_LOAD_FAILED, AVAILABILITY_MISSING),
+                )
             # Clear prior L1 errors for this revision once succeeded
             self.con.execute(
                 "DELETE FROM index_error WHERE bundle_id = ? AND stage = 'L1'",
@@ -956,7 +1365,18 @@ class AssetIndexDB:
                 "UPDATE bundle SET status = ?, updated_at = ? WHERE id = ?",
                 (BUNDLE_STATUS_FAILED, now, bundle_id),
             )
-            if mark_load_failed:
+            if error_code == "file_missing":
+                if version_id is not None:
+                    self.con.execute(
+                        "UPDATE version_bundle SET availability = ? WHERE version_id = ? AND bundle_id = ?",
+                        (AVAILABILITY_MISSING, version_id, bundle_id),
+                    )
+                else:
+                    self.con.execute(
+                        "UPDATE version_bundle SET availability = ? WHERE bundle_id = ?",
+                        (AVAILABILITY_MISSING, bundle_id),
+                    )
+            elif mark_load_failed:
                 if version_id is not None:
                     self.con.execute(
                         "UPDATE version_bundle SET availability = ? WHERE version_id = ? AND bundle_id = ?",
@@ -1047,15 +1467,64 @@ class AssetIndexDB:
         type_name: str | None = None,
         availability: str | None = None,
         after_id: int = 0,
+        cursor: str | int | None = None,
+        sort: str = "id_asc",
         limit: int = 100,
     ) -> PageResult:
-        """Keyset-paginated L0 address browser."""
+        """Keyset-paginated L0 address browser (supports ``id_asc``, ``key_asc``, ``key_desc``)."""
+        if sort not in ("id_asc", "key_asc", "key_desc"):
+            raise ValueError(f"unsupported sort order {sort!r}; expected 'id_asc', 'key_asc', or 'key_desc'")
         vid = version_id if version_id is not None else self.latest_version_id()
         if vid is None:
             return PageResult(items=[], next_cursor=None, limit=limit)
         limit = max(1, min(int(limit), 1000))
-        clauses = ["aa.version_id = ?", "aa.id > ?"]
-        params: list = [vid, int(after_id)]
+        clauses = ["aa.version_id = ?"]
+        params: list = [vid]
+
+        if sort == "id_asc":
+            eff_after_id = int(cursor) if cursor is not None and str(cursor) != "" else int(after_id)
+            clauses.append("aa.id > ?")
+            params.append(eff_after_id)
+            order_by = "aa.id ASC"
+        else:
+            parsed_pair: tuple[int, str] | None = None
+            raw_cursor = str(cursor) if cursor is not None and str(cursor) != "" else None
+            if raw_cursor is not None:
+                if raw_cursor.startswith("k:"):
+                    rest = raw_cursor[2:]
+                    if ":" in rest:
+                        id_s, k_s = rest.split(":", 1)
+                        try:
+                            parsed_pair = (int(id_s), k_s)
+                        except ValueError:
+                            parsed_pair = None
+                else:
+                    try:
+                        cid_only = int(raw_cursor)
+                    except ValueError:
+                        cid_only = 0
+                    if cid_only > 0:
+                        row = self.con.execute(
+                            "SELECT key FROM asset_address WHERE version_id = ? AND id = ?",
+                            (vid, cid_only),
+                        ).fetchone()
+                        if row is not None:
+                            parsed_pair = (cid_only, str(row["key"]))
+            elif after_id > 0:
+                row = self.con.execute(
+                    "SELECT key FROM asset_address WHERE version_id = ? AND id = ?",
+                    (vid, int(after_id)),
+                ).fetchone()
+                if row is not None:
+                    parsed_pair = (int(after_id), str(row["key"]))
+
+            if parsed_pair is not None:
+                c_id, c_key = parsed_pair
+                cmp_op = ">" if sort == "key_asc" else "<"
+                clauses.append(f"(aa.key {cmp_op} ? OR (aa.key = ? AND aa.id > ?))")
+                params.extend([c_key, c_key, c_id])
+            order_by = "aa.key ASC, aa.id ASC" if sort == "key_asc" else "aa.key DESC, aa.id ASC"
+
         if prefix:
             clauses.append("aa.key >= ? AND aa.key < ?")
             params.extend([prefix, prefix[:-1] + chr(ord(prefix[-1]) + 1)])
@@ -1077,7 +1546,7 @@ class AssetIndexDB:
                 ON vb.version_id = aa.version_id AND vb.bundle_id = aa.owner_bundle_id
             LEFT JOIN bundle b ON b.id = aa.owner_bundle_id
             WHERE {' AND '.join(clauses)}
-            ORDER BY aa.id ASC
+            ORDER BY {order_by}
             LIMIT ?
         """
         params.append(limit + 1)
@@ -1085,7 +1554,14 @@ class AssetIndexDB:
         has_more = len(rows) > limit
         page_rows = rows[:limit]
         items = [dict(r) for r in page_rows]
-        next_cursor = int(page_rows[-1]["id"]) if has_more and page_rows else None
+        if has_more and page_rows:
+            last = page_rows[-1]
+            if sort == "id_asc":
+                next_cursor: int | str | None = int(last["id"])
+            else:
+                next_cursor = f"k:{int(last['id'])}:{last['key']}"
+        else:
+            next_cursor = None
         return PageResult(items=items, next_cursor=next_cursor, limit=limit)
 
     def query_bundles(
@@ -1140,6 +1616,7 @@ class AssetIndexDB:
         container_glob: str | None = None,
         after_file_id: int = 0,
         after_path_id: int | None = None,
+        cursor: str | None = None,
         limit: int = 100,
     ) -> PageResult:
         """Keyset-paginated L1 object browser.
@@ -1148,6 +1625,10 @@ class AssetIndexDB:
         signed 64-bit Unity PathIDs across JSON/JS boundaries (02 §5).
         """
         limit = max(1, min(int(limit), 1000))
+        if cursor and after_path_id is None and after_file_id == 0:
+            parts = str(cursor).split(":", 1)
+            after_file_id = int(parts[0])
+            after_path_id = int(parts[1]) if len(parts) > 1 else None
         cname_map = self.class_name_map()
         if class_name and class_id is None:
             row = self.con.execute(
@@ -1211,10 +1692,10 @@ class AssetIndexDB:
                 "byte_size": int(r["byte_size"]),
                 "container_path": r["container_path"] or "",
             })
-        next_cursor = None
+        next_cursor: str | None = None
         if has_more and page_rows:
             last = page_rows[-1]
-            next_cursor = {"file_id": int(last["file_id"]), "path_id": str(last["path_id"])}
+            next_cursor = f"{int(last['file_id'])}:{int(last['path_id'])}"
         return PageResult(items=items, next_cursor=next_cursor, limit=limit)
 
     def resolve_cab(self, cab: str) -> str | None:
@@ -1265,17 +1746,24 @@ class AssetIndexDB:
         include_failed: bool = False,
         limit: int | None = None,
     ) -> list[dict]:
-        """Return local bundles needing L1 indexing (``pending`` / ``stale`` and optionally ``failed``)."""
+        """Return local Unity bundles needing L1 indexing (excludes Sound/-backed CRI files)."""
         statuses = [BUNDLE_STATUS_PENDING, BUNDLE_STATUS_STALE]
         if include_failed:
             statuses.append(BUNDLE_STATUS_FAILED)
         qs = ",".join("?" * len(statuses))
         params: list = list(statuses)
         join_vb = ""
-        clauses = [f"b.status IN ({qs})"]
+        clauses = [
+            f"b.status IN ({qs})",
+            "NOT (lf.relative_path LIKE 'Sound/%' OR lf.relative_path LIKE 'persistent/Sound/%')",
+        ]
         if version_id is not None:
             join_vb = "JOIN version_bundle vb ON vb.bundle_id = b.id AND vb.version_id = ?"
             params = [version_id] + params
+            if include_failed:
+                clauses.append("vb.availability IN ('installed', 'cached', 'fetched', 'load_failed')")
+            else:
+                clauses.append("vb.availability IN ('installed', 'cached', 'fetched')")
         if bundle_ids:
             bqs = ",".join("?" * len(bundle_ids))
             clauses.append(f"b.id IN ({bqs})")
@@ -1413,14 +1901,16 @@ class AssetIndexDB:
             f"""
             SELECT DISTINCT (
                 SELECT lf.abs_path FROM local_file lf
-                WHERE lf.bundle_id = b.id
+                WHERE lf.bundle_id = vb.bundle_id
                 ORDER BY CASE lf.source WHEN 'install' THEN 0 WHEN 'cache' THEN 1 ELSE 2 END
                 LIMIT 1
             ) AS abs_path
-            FROM bundle b
-            WHERE b.id IN ({wqs})
+            FROM version_bundle vb
+            WHERE vb.version_id = ?
+              AND vb.bundle_id IN ({wqs})
+              AND vb.availability IN ('installed', 'cached', 'fetched')
             """,
-            sorted(want_ids),
+            [vid, *sorted(want_ids)],
         ).fetchall()
         return sorted(r["abs_path"] for r in path_rows if r["abs_path"] and pathlib.Path(r["abs_path"]).exists())
 
@@ -1532,16 +2022,64 @@ class AssetIndexDB:
     # ------------------------------------------------------------------
 
     def gc_unreachable_bundles(self) -> int:
-        """Delete ``bundle`` rows not referenced by any ``version_bundle`` or ``local_file``."""
+        """Prune orphaned ``local_file`` rows and delete unreachable ``bundle`` rows."""
         with self.con:
+            self.con.execute(
+                """
+                DELETE FROM local_file
+                WHERE NOT EXISTS (SELECT 1 FROM version_bundle vb WHERE vb.bundle_id = local_file.bundle_id)
+                  AND NOT EXISTS (SELECT 1 FROM asset_address aa WHERE aa.owner_bundle_id = local_file.bundle_id)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM dependency d
+                      WHERE d.owner_bundle_id = local_file.bundle_id OR d.dep_bundle_id = local_file.bundle_id
+                  )
+                """
+            )
             cur = self.con.execute(
                 """
                 DELETE FROM bundle
-                WHERE id NOT IN (SELECT DISTINCT bundle_id FROM version_bundle)
-                  AND id NOT IN (SELECT DISTINCT bundle_id FROM local_file)
+                WHERE NOT EXISTS (SELECT 1 FROM version_bundle vb WHERE vb.bundle_id = bundle.id)
+                  AND NOT EXISTS (SELECT 1 FROM local_file lf WHERE lf.bundle_id = bundle.id)
+                  AND NOT EXISTS (SELECT 1 FROM asset_address aa WHERE aa.owner_bundle_id = bundle.id)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM dependency d
+                      WHERE d.owner_bundle_id = bundle.id OR d.dep_bundle_id = bundle.id
+                  )
                 """
             )
             return cur.rowcount
+
+    def vacuum_if_safe(self, *, min_freelist_bytes: int = 16 * 1024 * 1024) -> bool:
+        """Conditionally run ``PRAGMA wal_checkpoint(TRUNCATE)`` + ``VACUUM``.
+
+        Only vacuums when freelist bytes meet ``min_freelist_bytes`` and free
+        disk space on the DB volume is at least ``2 * db_size``.
+        """
+        if self.read_only or self._is_memory:
+            return False
+        page_size = int(self.con.execute("PRAGMA page_size").fetchone()[0])
+        page_count = int(self.con.execute("PRAGMA page_count").fetchone()[0])
+        freelist_count = int(self.con.execute("PRAGMA freelist_count").fetchone()[0])
+        freelist_bytes = page_size * freelist_count
+        if freelist_bytes < int(min_freelist_bytes):
+            return False
+        resolved = self.db_path.resolve()
+        try:
+            disk_size = resolved.stat().st_size if resolved.is_file() else 0
+        except OSError:
+            disk_size = 0
+        db_size = max(disk_size, page_size * page_count)
+        try:
+            free_space = shutil.disk_usage(resolved.parent).free
+        except OSError:
+            return False
+        if free_space < db_size * 2:
+            return False
+        if self.con.in_transaction:
+            self.con.commit()
+        self.con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        self.con.execute("VACUUM")
+        return True
 
     def space_stats(self) -> dict:
         page_size = int(self.con.execute("PRAGMA page_size").fetchone()[0])

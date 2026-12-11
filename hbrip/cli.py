@@ -51,8 +51,32 @@ def _build_asset_state_and_roots(a, game_or_aa):
     return state, roots
 
 
+def _infer_game_root(
+    game_root: pathlib.Path | None,
+    *,
+    aa_dir: pathlib.Path | None = None,
+    sound_dirs: list[tuple[str, pathlib.Path]] | tuple[tuple[str, pathlib.Path], ...] = (),
+) -> pathlib.Path | None:
+    """Infer the game installation root from ``--game``, ``--aa``, or ``StreamingAssets/Sound``."""
+    if game_root is not None:
+        return pathlib.Path(game_root)
+    if aa_dir is not None:
+        ap = pathlib.Path(aa_dir)
+        if ap.name.lower() == "aa" and ap.parent.name.lower() == "streamingassets":
+            cand = ap.parent.parent.parent
+            if ap.parent.parent.name.lower() == "heavenburnsred_data" or (cand / "HeavenBurnsRed_Data").is_dir():
+                return cand
+    for _src, sd in sound_dirs:
+        sp = pathlib.Path(sd)
+        if sp.name.lower() == "sound" and sp.parent.name.lower() == "streamingassets":
+            cand = sp.parent.parent.parent
+            if sp.parent.parent.name.lower() == "heavenburnsred_data" or (cand / "HeavenBurnsRed_Data").is_dir():
+                return cand
+    return None
+
+
 def cmd_index(a):
-    from .index_db import AssetIndexDB
+    from .index_db import AssetIndexDB, stable_installation_id
     from .index_engine import build_l0_index, ensure_l1_for_bundles, scan_l1_bundles
     from .media_index import index_sound_directories
 
@@ -71,11 +95,16 @@ def cmd_index(a):
     if getattr(a, "gc", False):
         with AssetIndexDB(db_path) as db:
             removed = db.gc_unreachable_bundles()
+            vacuumed = db.vacuum_if_safe()
             space = db.space_stats()
         if getattr(a, "json_out", False):
-            print(json.dumps({"gc_removed_bundles": removed, "space": space}, ensure_ascii=False, indent=2))
+            print(json.dumps(
+                {"gc_removed_bundles": removed, "vacuumed": vacuumed, "space": space},
+                ensure_ascii=False,
+                indent=2,
+            ))
         else:
-            print(f"gc: removed {removed} unreachable bundle(s); db={space['total_bytes']} B")
+            print(f"gc: removed {removed} unreachable bundle(s); vacuumed={vacuumed}; db={space['total_bytes']} B")
         return 0
 
     mode = getattr(a, "mode", None) or scheduler.MODE_BALANCED
@@ -87,6 +116,7 @@ def cmd_index(a):
         aa_dir = pathlib.Path(a.aa) if getattr(a, "aa", None) else (
             config.GamePaths.detect(game_root).catalog_dir if game_root else None
         )
+        game_root = _infer_game_root(game_root, aa_dir=aa_dir)
         state, roots = _build_asset_state_and_roots(a, game_root or aa_dir)
         out_summary = {}
         with AssetIndexDB(db_path) as db:
@@ -113,7 +143,14 @@ def cmd_index(a):
                         sdirs.append(("install", sd))
                 for psd in roots.persistent_sound_dirs:
                     sdirs.append(("persistent", psd))
-                out_summary["media"] = index_sound_directories(db, sdirs, version_id=vid)
+                eff_root = _infer_game_root(game_root, aa_dir=aa_dir, sound_dirs=sdirs)
+                inst_id = stable_installation_id(eff_root or aa_dir or sel.catalog_path.parent)
+                out_summary["media"] = index_sound_directories(
+                    db,
+                    sdirs,
+                    installation_id=inst_id,
+                    version_id=vid,
+                )
 
             on_demand = getattr(a, "on_demand", None) or []
             if on_demand:
@@ -271,6 +308,7 @@ def cmd_catalog(a):
     game_root = pathlib.Path(a.game) if a.game else None
     if a.aa:
         aa = pathlib.Path(a.aa)
+        game_root = _infer_game_root(game_root, aa_dir=aa)
     elif game_root is not None:
         aa = config.GamePaths.detect(game_root).catalog_dir
     elif getattr(a, "catalog", None):
@@ -373,7 +411,8 @@ def cmd_browse(a):
                 glob=a.glob,
                 type_name=a.type_name,
                 availability=a.availability,
-                after_id=int(a.cursor or 0),
+                cursor=a.cursor,
+                sort=getattr(a, "sort", "id_asc") or "id_asc",
                 limit=a.limit,
             )
         elif a.kind == "bundles":
@@ -552,8 +591,9 @@ def run_all(game, out, workers=None, memory_budget=None, mesh_format="glb", audi
     """All-in-one pipeline: L0 catalog -> incremental L1 index -> extract -> media."""
     from . import media, catalog as _catalog
     from .index_db import AssetIndexDB
-    from .index_engine import build_l0_index
+    from .index_engine import build_l0_index, scan_l1_bundles
     from .scheduler import plan_max_bundles, resolve_budget
+    from .sources import is_sound_backed_relative_path
 
     gp = config.GamePaths.detect(game)
     _require_tools({"audio", "video"}, encode=(audio_format != "wav"))
@@ -566,24 +606,53 @@ def run_all(game, out, workers=None, memory_budget=None, mesh_format="glb", audi
     cat_bin = gp.catalog_dir / "catalog.bin"
     if cat_bin.exists():
         with AssetIndexDB(index_db) as db:
-            l0_summary, cat, _sel, _res = build_l0_index(
+            l0_summary, cat, _sel, res = build_l0_index(
                 db,
                 game_root=gp.root,
                 aa_dir=gp.catalog_dir,
             )
+            vid = l0_summary["version_id"]
+            pending = db.pending_local_bundles(version_id=vid)
+            p, task = _bar(len(pending), "index")
+            prev_done = 0
+
+            def _on_prog(p_info):
+                nonlocal prev_done
+                done_now = p_info.scanned + p_info.failed + p_info.skipped
+                delta = done_now - prev_done
+                if delta > 0:
+                    p.advance(task, delta)
+                    prev_done = done_now
+
+            with p:
+                scan_l1_bundles(
+                    db,
+                    version_id=vid,
+                    workers=workers,
+                    budget=memory_budget,
+                    on_progress=_on_prog,
+                )
         _catalog.write_manifest(cat, out / "catalog")
         naddr = sum(1 for k in cat.resources if isinstance(k, str))
         catalog_summary = {"addresses": naddr, "bundles": l0_summary["total_bundles"]}
         print(f"catalog: {naddr} addresses, {catalog_summary['bundles']} bundles")
+        bundles = list(
+            dict.fromkeys(
+                rec.local_path
+                for rec in res.bundles.values()
+                if rec.local_path is not None
+                and not is_sound_backed_relative_path(rec.relative_path)
+                and rec.local_path.is_file()
+            )
+        )
     else:
         print(f"note: {cat_bin} not found; closure falls back to CAB externals")
-
-    # --- index ---
-    bundles = [pathlib.Path(p) for p in discover_bundles(gp.catalog_dir, include_windows_cache=True)]
-    p, task = _bar(len(bundles), "index")
-    with p:
-        build_index(bundles, str(index_db), workers=workers, budget=memory_budget,
-                    catalog_hash=gp.catalog_hash, progress=lambda n: p.advance(task, n))
+        # --- index (standalone fallback without catalog.bin) ---
+        bundles = [pathlib.Path(p) for p in discover_bundles(gp.catalog_dir, include_windows_cache=True)]
+        p, task = _bar(len(bundles), "index")
+        with p:
+            build_index(bundles, str(index_db), workers=workers, budget=memory_budget,
+                        catalog_hash=gp.catalog_hash, progress=lambda n: p.advance(task, n))
 
     maxb = plan_max_bundles(resolve_budget(memory_budget))
 
@@ -756,6 +825,7 @@ def main(argv=None):
     pb.add_argument("--availability")
     pb.add_argument("--status")
     pb.add_argument("--bundle-id", dest="bundle_id", type=int)
+    pb.add_argument("--sort", choices=["id_asc", "key_asc", "key_desc"], default="id_asc")
     pb.add_argument("--cursor")
     pb.add_argument("--limit", type=int, default=50)
     pb.add_argument("--json", dest="json_out", action="store_true")

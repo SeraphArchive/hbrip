@@ -16,6 +16,7 @@ Orchestrates:
 from __future__ import annotations
 
 import concurrent.futures as cf
+import hashlib
 import pathlib
 import re
 import threading
@@ -35,12 +36,14 @@ from .index_db import (
     stable_installation_id,
 )
 from .scheduler import (
+    DEFAULT_PER_WORKER,
     IndexProgress,
     MODE_BACKGROUND,
     MODE_BALANCED,
     PRIORITY_BACKGROUND_PRESCAN,
     PRIORITY_EXPLICIT_TASK,
     PRIORITY_USER_BROWSE,
+    PriorityWorkQueue,
     RUST_META_PER_WORKER,
     current_rss_bytes,
     is_game_running,
@@ -57,6 +60,20 @@ from .sources import (
 )
 
 _CAB_RE = re.compile(r"CAB-[0-9a-fA-F]+")
+_TRANSIENT_WORKER_ERRORS = frozenset({"worker_eof", "worker_io_error", "protocol_json_error"})
+_GAME_CHECK_INTERVAL_SEC = 2.0
+_RSS_SAMPLE_EVERY = 32
+
+
+def _sha256_file_bytes(path: pathlib.Path) -> bytes | None:
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.digest()
+    except OSError:
+        return None
 
 
 def _file_stamp(path: pathlib.Path) -> tuple[int, int] | None:
@@ -70,18 +87,15 @@ def _file_stamp(path: pathlib.Path) -> tuple[int, int] | None:
 def scan_bundle_unitypy(path: str | pathlib.Path) -> BundleL1Scan:
     """Extract normalized L1 metadata for one bundle using UnityPy."""
     import UnityPy
+    from UnityPy.files.SerializedFile import SerializedFile as _UnitySerializedFile
 
     p = pathlib.Path(path)
-    env = UnityPy.load(str(p))
 
     sf_objects: dict[str, list[tuple[int, int, int, int]]] = {}
     sf_meta: dict[str, tuple[int | None, str | None, int | None]] = {}
     sf_exts: dict[str, list[tuple[int, str | None, str | None, str | None]]] = {}
     sf_containers: dict[str, list[tuple[str, int, int]]] = {}
     sf_types: dict[str, dict[int, str]] = {}
-
-    # Walk SerializedFiles first so even empty CABs and all externals are captured
-    from UnityPy.files.SerializedFile import SerializedFile as _UnitySerializedFile
 
     def _visit_file(fobj) -> None:
         if hasattr(fobj, "files") and isinstance(fobj.files, dict):
@@ -109,34 +123,46 @@ def scan_bundle_unitypy(path: str | pathlib.Path) -> BundleL1Scan:
                     exts.append((idx, cab, epath or None, guid))
                 sf_exts[name] = exts
 
-    for top in env.files.values():
-        _visit_file(top)
+    with open(p, "rb") as fh:
+        env = UnityPy.load(fh)
 
-    for obj in env.objects:
-        sf = obj.assets_file
-        sf_name = getattr(sf, "name", None) if sf is not None else p.name
-        if sf_name not in sf_meta:
-            hdr = getattr(sf, "header", None) if sf is not None else None
-            sf_meta[sf_name] = (
-                getattr(hdr, "version", None),
-                getattr(sf, "unity_version", None) if sf is not None else None,
-                None,
-            )
-            sf_objects.setdefault(sf_name, [])
-            sf_exts.setdefault(sf_name, [])
-            sf_containers.setdefault(sf_name, [])
-            sf_types.setdefault(sf_name, {})
+        # Walk SerializedFiles first so even empty CABs and all externals are captured
+        for top in env.files.values():
+            _visit_file(top)
 
-        cid = int(obj.type.value) if hasattr(obj.type, "value") else int(getattr(obj, "type_id", 0))
-        tname = obj.type.name if hasattr(obj.type, "name") else f"ClassID_{cid}"
-        sf_types[sf_name][cid] = tname
-        byte_off = int(getattr(obj, "byte_start", 0) or 0)
-        byte_sz = int(getattr(obj, "byte_size", 0) or 0)
-        sf_objects[sf_name].append((int(obj.path_id), cid, byte_off, byte_sz))
+        for obj in env.objects:
+            sf = obj.assets_file
+            sf_name = getattr(sf, "name", None) if sf is not None else p.name
+            if sf_name not in sf_meta:
+                hdr = getattr(sf, "header", None) if sf is not None else None
+                sf_meta[sf_name] = (
+                    getattr(hdr, "version", None),
+                    getattr(sf, "unity_version", None) if sf is not None else None,
+                    None,
+                )
+                sf_objects.setdefault(sf_name, [])
+                sf_exts.setdefault(sf_name, [])
+                sf_containers.setdefault(sf_name, [])
+                sf_types.setdefault(sf_name, {})
 
-        if tname == "AssetBundle":
-            try:
-                tt = obj.read_typetree()
+            cid = int(obj.type.value) if hasattr(obj.type, "value") else int(getattr(obj, "type_id", 0))
+            tname = obj.type.name if hasattr(obj.type, "name") else f"ClassID_{cid}"
+            sf_types[sf_name][cid] = tname
+            byte_off = int(getattr(obj, "byte_start", 0) or 0)
+            byte_sz = int(getattr(obj, "byte_size", 0) or 0)
+            sf_objects[sf_name].append((int(obj.path_id), cid, byte_off, byte_sz))
+
+            if tname == "AssetBundle":
+                try:
+                    tt = obj.read_typetree()
+                except Exception as exc:  # noqa: BLE001
+                    raise ValueError(
+                        f"malformed AssetBundle container in {sf_name} (path_id={obj.path_id}): {exc}"
+                    ) from exc
+                if not isinstance(tt, dict):
+                    raise ValueError(
+                        f"malformed AssetBundle typetree in {sf_name} (path_id={obj.path_id}): expected dict"
+                    )
                 for entry in tt.get("m_Container", []) or []:
                     if not isinstance(entry, (list, tuple)) or len(entry) < 2:
                         continue
@@ -148,8 +174,9 @@ def scan_bundle_unitypy(path: str | pathlib.Path) -> BundleL1Scan:
                         pid = int(asset_pptr["m_PathID"])
                         if cpath:
                             sf_containers[sf_name].append((str(cpath), fref, pid))
-            except Exception:
-                pass
+
+    if not sf_meta:
+        raise ValueError(f"corrupt or unsupported Unity bundle: no SerializedFile found ({p.name})")
 
     scans = []
     for name in sorted(sf_meta):
@@ -308,16 +335,19 @@ def scan_l1_bundles(
         else bool(pause_when_game_running)
     )
 
-    def _should_stop() -> bool:
-        if cancel_event is not None and cancel_event.is_set():
-            return True
-        if pause_event is not None and pause_event.is_set():
-            return True
-        if auto_pause_game and is_game_running():
-            return True
-        return False
+    last_game_check: float | None = None
+    cached_game_running = False
 
-    vid = version_id if version_id is not None else db.latest_version_id()
+    def _check_game_running() -> bool:
+        nonlocal last_game_check, cached_game_running
+        now = time.monotonic()
+        if last_game_check is None or (now - last_game_check) >= _GAME_CHECK_INTERVAL_SEC:
+            cached_game_running = is_game_running()
+            last_game_check = now
+        return cached_game_running
+
+    initial_latest_vid = db.latest_version_id()
+    vid = version_id if version_id is not None else initial_latest_vid
     todo = db.pending_local_bundles(
         version_id=vid,
         bundle_ids=bundle_ids,
@@ -329,34 +359,86 @@ def scan_l1_bundles(
         pending=len(todo),
         total=len(todo),
     )
+
+    def _should_stop() -> bool:
+        if cancel_event is not None and cancel_event.is_set():
+            return True
+        if pause_event is not None and pause_event.is_set():
+            prog.paused = True
+            return True
+        if auto_pause_game and _check_game_running():
+            prog.paused = True
+            return True
+        if db.latest_version_id() != initial_latest_vid:
+            prog.version_changed = True
+            return True
+        return False
+
     if not todo:
         prog.elapsed_sec = time.perf_counter() - t0
         if on_progress:
             on_progress(prog)
         return prog
 
+    if _should_stop():
+        prog.elapsed_sec = time.perf_counter() - t0
+        if on_progress:
+            on_progress(prog)
+        return prog
+
+    resolved_budget = resolve_budget(budget, mode=mode)
+    catalog_sizes: dict[int, int] = {
+        int(r["bundle_id"]): int(r.get("catalog_size") or 0) for r in todo
+    }
+    work_queue = PriorityWorkQueue(maxsize=256)
+    todo_iter = iter(todo)
+
+    def _fill_queue() -> None:
+        while work_queue.maxsize == 0 or len(work_queue) < work_queue.maxsize:
+            try:
+                r = next(todo_iter)
+            except StopIteration:
+                break
+            task = (int(r["bundle_id"]), r["abs_path"], int(r["local_file_id"]))
+            if not work_queue.push(task, priority):
+                break
+
+    _fill_queue()
+
     use_rust = False
     rust_client = None
+    effective_workers = 1
     if backend in ("auto", "rust"):
         from . import rust_meta
 
         exe = rust_meta.find_meta_binary(rust_bin)
         if exe is not None:
             use_rust = True
-            rust_client = rust_meta.RustMetaPool(
-                exe,
-                workers=plan_workers(
-                    free_bytes=resolve_budget(budget, mode=mode),
-                    per_worker=RUST_META_PER_WORKER,
-                    override=workers,
-                    mode=mode,
-                    current_rss=current_rss_bytes(),
-                ),
+            effective_workers = plan_workers(
+                free_bytes=resolved_budget,
+                per_worker=RUST_META_PER_WORKER,
+                override=workers,
+                mode=mode,
+                current_rss=current_rss_bytes(),
             )
+            rust_client = rust_meta.RustMetaPool(exe, workers=effective_workers)
         elif backend == "rust":
             raise RuntimeError(
                 "Rust metadata reader binary (hbr-unity-meta) not found; "
                 "build rust/ with 'cargo build --release' or pass --backend unitypy"
+            )
+
+    processed_since_start = 0
+
+    def _maybe_sample_rss(per_worker_bytes: int) -> None:
+        nonlocal effective_workers
+        if processed_since_start > 0 and (processed_since_start % _RSS_SAMPLE_EVERY) == 0:
+            effective_workers = plan_workers(
+                free_bytes=resolved_budget,
+                per_worker=per_worker_bytes,
+                override=workers,
+                mode=mode,
+                current_rss=current_rss_bytes(),
             )
 
     def _handle_result(
@@ -367,11 +449,23 @@ def scan_l1_bundles(
         err_code: str | None,
         err_msg: str | None,
         nbytes: int,
+        *,
+        mark_load_failed_override: bool | None = None,
     ) -> None:
+        nonlocal processed_since_start
         prog.bytes_read += nbytes
         prog.pending = max(0, prog.pending - 1)
         if err_code is None and scan is not None:
-            db.commit_l1_scan(bid, scan, local_file_id=lf_id)
+            verified_digest: bytes | None = None
+            expected_size = catalog_sizes.get(bid, 0)
+            if expected_size > 0 and nbytes != expected_size:
+                verified_digest = _sha256_file_bytes(pathlib.Path(abs_path))
+            db.commit_l1_scan(
+                bid,
+                scan,
+                verified_digest=verified_digest,
+                local_file_id=lf_id,
+            )
             prog.scanned += 1
         elif err_code == "file_changed":
             # File was updated mid-read by Steam/game: leave pending for retry
@@ -382,15 +476,20 @@ def scan_l1_bundles(
                 )
             prog.skipped += 1
         else:
+            if mark_load_failed_override is not None:
+                mark_lf = mark_load_failed_override
+            else:
+                mark_lf = err_code not in ("file_missing", *_TRANSIENT_WORKER_ERRORS)
             db.record_bundle_failure(
                 bid,
                 stage="L1",
                 error_code=err_code or "scan_error",
                 message=err_msg or "unknown L1 scan failure",
-                mark_load_failed=(err_code != "file_missing"),
+                mark_load_failed=mark_lf,
                 version_id=vid,
             )
             prog.failed += 1
+        processed_since_start += 1
         prog.elapsed_sec = time.perf_counter() - t0
         if on_progress:
             on_progress(prog)
@@ -398,13 +497,20 @@ def scan_l1_bundles(
     try:
         if use_rust and rust_client is not None:
             with rust_client:
-                tasks = [(int(r["bundle_id"]), r["abs_path"], int(r["local_file_id"])) for r in todo]
-                # Batch in chunks so pause/cancel take effect promptly at batch boundaries
-                chunk_size = max(16, rust_client.workers * 8)
-                for off in range(0, len(tasks), chunk_size):
+                while True:
                     if _should_stop():
                         break
-                    chunk = tasks[off:off + chunk_size]
+                    _fill_queue()
+                    cur_w = max(1, min(rust_client.workers, effective_workers))
+                    chunk_size = min(max(16, cur_w * 8), work_queue.maxsize or 256)
+                    chunk: list[tuple[int, str, int]] = []
+                    for _ in range(chunk_size):
+                        item = work_queue.pop()
+                        if item is None:
+                            break
+                        chunk.append(item)  # type: ignore[arg-type]
+                    if not chunk:
+                        break
                     stamps = {bid: _file_stamp(pathlib.Path(ap)) for bid, ap, _ in chunk}
                     for bid, ap, lf_id in chunk:
                         db.mark_bundle_indexing(bid)
@@ -415,9 +521,11 @@ def scan_l1_bundles(
                         after = _file_stamp(pathlib.Path(ap))
                         if before is None:
                             _handle_result(bid, lf_id, ap, None, "file_missing", f"file not found: {ap}", 0)
+                            _maybe_sample_rss(RUST_META_PER_WORKER)
                             continue
                         if after != before:
                             _handle_result(bid, lf_id, ap, None, "file_changed", "file mutated during Rust scan", nbytes)
+                            _maybe_sample_rss(RUST_META_PER_WORKER)
                             continue
                         if rres.status == "ok" and rres.scan is not None:
                             _handle_result(bid, lf_id, ap, rres.scan, None, None, nbytes)
@@ -425,45 +533,78 @@ def scan_l1_bundles(
                             # Explicit fallback to UnityPy on unsupported format variant (02 §6)
                             _, _, _, up_scan, up_code, up_msg, up_bytes = _scan_worker_unitypy((bid, ap, lf_id))
                             _handle_result(bid, lf_id, ap, up_scan, up_code, up_msg, up_bytes)
+                        elif rres.error_code in _TRANSIENT_WORKER_ERRORS:
+                            # Transient Rust worker crash/EOF: never corrupt availability to load_failed.
+                            if backend == "auto":
+                                _, _, _, up_scan, up_code, up_msg, up_bytes = _scan_worker_unitypy((bid, ap, lf_id))
+                                if up_code is None and up_scan is not None:
+                                    _handle_result(bid, lf_id, ap, up_scan, None, None, up_bytes)
+                                else:
+                                    _handle_result(
+                                        bid,
+                                        lf_id,
+                                        ap,
+                                        None,
+                                        up_code or rres.error_code,
+                                        up_msg or rres.message,
+                                        up_bytes,
+                                        mark_load_failed_override=False,
+                                    )
+                            else:
+                                _handle_result(
+                                    bid,
+                                    lf_id,
+                                    ap,
+                                    None,
+                                    rres.error_code,
+                                    rres.message,
+                                    nbytes,
+                                    mark_load_failed_override=False,
+                                )
                         else:
                             _handle_result(bid, lf_id, ap, None, rres.error_code or "rust_error", rres.message, nbytes)
+                        _maybe_sample_rss(RUST_META_PER_WORKER)
             return prog
 
         # UnityPy backend (serial or bounded ProcessPoolExecutor)
         n_workers = plan_workers(
-            free_bytes=resolve_budget(budget, mode=mode),
+            free_bytes=resolved_budget,
             override=workers,
             mode=mode,
             current_rss=current_rss_bytes(),
         )
-        tasks = [(int(r["bundle_id"]), r["abs_path"], int(r["local_file_id"])) for r in todo]
-        if n_workers <= 1 or len(tasks) <= 1:
-            for t in tasks:
+        effective_workers = n_workers
+        if n_workers <= 1 or len(todo) <= 1:
+            while True:
                 if _should_stop():
                     break
-                db.mark_bundle_indexing(t[0])
-                bid, lf_id, ap, scan, ec, em, nb = _scan_worker_unitypy(t)
+                _fill_queue()
+                t = work_queue.pop()
+                if t is None:
+                    break
+                db.mark_bundle_indexing(t[0])  # type: ignore[index]
+                bid, lf_id, ap, scan, ec, em, nb = _scan_worker_unitypy(t)  # type: ignore[arg-type]
                 _handle_result(bid, lf_id, ap, scan, ec, em, nb)
+                _maybe_sample_rss(DEFAULT_PER_WORKER)
         else:
-            max_inflight = max(n_workers, n_workers * 2)
-            it = iter(tasks)
             with cf.ProcessPoolExecutor(max_workers=n_workers) as ex:
                 inflight: set[cf.Future] = set()
                 exhausted = False
 
                 def _refill() -> None:
                     nonlocal exhausted
+                    max_inflight = max(1, min(n_workers, effective_workers) * 2)
                     while not exhausted and len(inflight) < max_inflight:
                         if _should_stop():
                             exhausted = True
                             break
-                        try:
-                            item = next(it)
-                        except StopIteration:
+                        _fill_queue()
+                        item = work_queue.pop()
+                        if item is None:
                             exhausted = True
                             break
-                        db.mark_bundle_indexing(item[0])
-                        inflight.add(ex.submit(_scan_worker_unitypy, item))
+                        db.mark_bundle_indexing(item[0])  # type: ignore[index]
+                        inflight.add(ex.submit(_scan_worker_unitypy, item))  # type: ignore[arg-type]
 
                 _refill()
                 while inflight:
@@ -471,7 +612,8 @@ def scan_l1_bundles(
                     for fut in done:
                         bid, lf_id, ap, scan, ec, em, nb = fut.result()
                         _handle_result(bid, lf_id, ap, scan, ec, em, nb)
-                    if not ((cancel_event and cancel_event.is_set()) or (pause_event and pause_event.is_set())):
+                        _maybe_sample_rss(DEFAULT_PER_WORKER)
+                    if not exhausted and not _should_stop():
                         _refill()
     finally:
         # Ensure any unconsumed 'indexing' rows return cleanly to 'pending' on pause/cancel

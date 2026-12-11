@@ -66,14 +66,20 @@ def parse_acb_metadata(acb_bytes: bytes) -> tuple[str | None, list[str], str | N
 
     try:
         blob = root.get_cell(0, "StreamAwbHash")
-        if isinstance(blob, (bytes, bytearray)) and len(blob) >= 4:
-            saw = UTF(bytes(blob))
-            sname = saw.get_cell(0, "Name")
-            shash = saw.get_cell(0, "Hash")
-            if isinstance(sname, str) and sname:
-                bank_name = sname
-            if isinstance(shash, (bytes, bytearray)) and len(shash) == 16:
-                stream_md5 = bytes(shash).hex()
+        if isinstance(blob, (bytes, bytearray)):
+            if len(blob) >= 4 and blob[:4] == b"@UTF":
+                saw = UTF(bytes(blob))
+                try:
+                    sname = saw.get_cell(0, "Name")
+                    if isinstance(sname, str) and sname:
+                        bank_name = sname
+                except Exception:  # noqa: BLE001
+                    pass
+                shash = saw.get_cell(0, "Hash")
+                if isinstance(shash, (bytes, bytearray)) and len(shash) == 16:
+                    stream_md5 = bytes(shash).hex()
+            elif len(blob) == 16:
+                stream_md5 = bytes(blob).hex()
     except Exception:  # noqa: BLE001
         pass
 
@@ -127,7 +133,7 @@ def index_sound_directories(
     """
     dirs = [(src, pathlib.Path(d)) for src, d in sound_dirs if d and pathlib.Path(d).is_dir()]
     if not dirs:
-        return {"scanned": 0, "reused": 0, "paired": 0, "total": 0}
+        return {"scanned": 0, "reused": 0, "paired": 0, "pruned": 0, "total": 0}
     inst_id = installation_id or stable_installation_id(dirs[0][1])
 
     existing: dict[tuple[str, str], dict] = {
@@ -139,11 +145,20 @@ def index_sound_directories(
     }
     addr_by_hash = _catalog_sound_address_map(db, version_id)
 
+    scanned_sources = {src for src, _ in dirs}
+    seen_by_source: dict[str, set[str]] = {src: set() for src in scanned_sources}
+
     scanned = 0
     reused = 0
     rows_to_upsert: list[dict] = []
     awb_by_md5: dict[str, str] = {}
     acb_stream_md5: dict[tuple[str, str], str] = {}
+
+    # Keep AWB MD5s from other (non-scanned) sources of this installation available for cross-root pairing.
+    for (src, _rel), prev in existing.items():
+        if src not in scanned_sources and prev.get("magic") == "AFS2" and prev.get("content_md5"):
+            if prev.get("abs_path") and pathlib.Path(prev["abs_path"]).is_file():
+                awb_by_md5[prev["content_md5"]] = prev["abs_path"]
 
     for source_label, root in dirs:
         try:
@@ -164,11 +179,20 @@ def index_sound_directories(
 
             if prev is not None and int(prev["size"]) == fsize and int(prev["mtime_ns"]) == mtime_ns:
                 reused += 1
+                seen_by_source[source_label].add(rel)
                 row = dict(prev)
+                row["abs_path"] = str(abs_path)
+                row.setdefault("stream_awb_md5", None)
                 if cat_addr and not row.get("catalog_address"):
                     row["catalog_address"] = cat_addr
                 if row["magic"] == "AFS2" and row.get("content_md5"):
                     awb_by_md5[row["content_md5"]] = row["abs_path"]
+                elif row["magic"] == "@UTF":
+                    if row.get("stream_awb_md5"):
+                        acb_stream_md5[(source_label, rel)] = row["stream_awb_md5"]
+                    # Clear stale linked_awb_path if the previously linked AWB vanished
+                    if row.get("linked_awb_path") and not pathlib.Path(row["linked_awb_path"]).is_file():
+                        row["linked_awb_path"] = None
                 rows_to_upsert.append(row)
                 continue
 
@@ -176,9 +200,11 @@ def index_sound_directories(
             if magic is None:
                 continue  # skip .gitkeep or unknown non-CRI files
 
+            seen_by_source[source_label].add(rel)
             bank_name: str | None = None
             cue_names: list[str] = []
             content_md5: str | None = None
+            stream_md5: str | None = None
 
             if magic == "@UTF":
                 try:
@@ -208,6 +234,7 @@ def index_sound_directories(
                 "linked_awb_path": None,
                 "catalog_address": cat_addr,
                 "content_md5": content_md5,
+                "stream_awb_md5": stream_md5,
             })
 
     paired = 0
@@ -216,50 +243,67 @@ def index_sound_directories(
         s_md5 = acb_stream_md5.get(key)
         if s_md5 and s_md5 in awb_by_md5:
             row["linked_awb_path"] = awb_by_md5[s_md5]
+        elif s_md5 and row.get("linked_awb_path") and not pathlib.Path(row["linked_awb_path"]).is_file():
+            row["linked_awb_path"] = None
         if row.get("linked_awb_path"):
             paired += 1
 
+    to_prune: list[tuple[str, str, str]] = [
+        (inst_id, src, rel)
+        for (src, rel) in existing
+        if src in seen_by_source and rel not in seen_by_source[src]
+    ]
+
     with db.con:
-        db.con.executemany(
-            """
-            INSERT INTO media_file(
-                installation_id, source, relative_path, abs_path, magic,
-                size, mtime_ns, bank_name, cue_names_json, linked_awb_path,
-                catalog_address, content_md5
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(installation_id, source, relative_path) DO UPDATE SET
-                abs_path = excluded.abs_path,
-                magic = excluded.magic,
-                size = excluded.size,
-                mtime_ns = excluded.mtime_ns,
-                bank_name = COALESCE(excluded.bank_name, media_file.bank_name),
-                cue_names_json = COALESCE(excluded.cue_names_json, media_file.cue_names_json),
-                linked_awb_path = COALESCE(excluded.linked_awb_path, media_file.linked_awb_path),
-                catalog_address = COALESCE(excluded.catalog_address, media_file.catalog_address),
-                content_md5 = COALESCE(excluded.content_md5, media_file.content_md5)
-            """,
-            [
-                (
-                    r["installation_id"],
-                    r["source"],
-                    r["relative_path"],
-                    r["abs_path"],
-                    r["magic"],
-                    r["size"],
-                    r["mtime_ns"],
-                    r["bank_name"],
-                    r["cue_names_json"],
-                    r["linked_awb_path"],
-                    r["catalog_address"],
-                    r["content_md5"],
-                )
-                for r in rows_to_upsert
-            ],
-        )
+        if rows_to_upsert:
+            db.con.executemany(
+                """
+                INSERT INTO media_file(
+                    installation_id, source, relative_path, abs_path, magic,
+                    size, mtime_ns, bank_name, cue_names_json, linked_awb_path,
+                    catalog_address, content_md5, stream_awb_md5
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(installation_id, source, relative_path) DO UPDATE SET
+                    abs_path = excluded.abs_path,
+                    magic = excluded.magic,
+                    size = excluded.size,
+                    mtime_ns = excluded.mtime_ns,
+                    bank_name = COALESCE(excluded.bank_name, media_file.bank_name),
+                    cue_names_json = COALESCE(excluded.cue_names_json, media_file.cue_names_json),
+                    linked_awb_path = excluded.linked_awb_path,
+                    catalog_address = COALESCE(excluded.catalog_address, media_file.catalog_address),
+                    content_md5 = COALESCE(excluded.content_md5, media_file.content_md5),
+                    stream_awb_md5 = COALESCE(excluded.stream_awb_md5, media_file.stream_awb_md5)
+                """,
+                [
+                    (
+                        r["installation_id"],
+                        r["source"],
+                        r["relative_path"],
+                        r["abs_path"],
+                        r["magic"],
+                        r["size"],
+                        r["mtime_ns"],
+                        r["bank_name"],
+                        r["cue_names_json"],
+                        r["linked_awb_path"],
+                        r["catalog_address"],
+                        r["content_md5"],
+                        r.get("stream_awb_md5"),
+                    )
+                    for r in rows_to_upsert
+                ],
+            )
+        if to_prune:
+            db.con.executemany(
+                "DELETE FROM media_file WHERE installation_id = ? AND source = ? AND relative_path = ?",
+                to_prune,
+            )
 
     return {
         "scanned": scanned,
         "reused": reused,
         "paired": paired,
+        "pruned": len(to_prune),
         "total": len(rows_to_upsert),
     }

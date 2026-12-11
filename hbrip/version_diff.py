@@ -250,10 +250,26 @@ def _diff_bundle_l1(
                 "delta": delta,
             }
 
+    def _mapped_object_count(bid: int) -> int:
+        row = db.con.execute(
+            """
+            SELECT COUNT(*) FROM (
+                SELECT DISTINCT cm.file_id, cm.target_path_id
+                FROM container_mapping cm
+                JOIN serialized_file sf ON sf.id = cm.file_id
+                JOIN object o
+                    ON o.file_id = cm.file_id AND o.path_id = cm.target_path_id
+                WHERE sf.bundle_id = ? AND cm.target_file_ref = 0
+            )
+            """,
+            (bid,),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
     total_from = sum(cc_from.values())
     total_to = sum(cc_to.values())
-    unmatched_from = max(0, total_from - len(c_from))
-    unmatched_to = max(0, total_to - len(c_to))
+    unmatched_from = max(0, total_from - _mapped_object_count(from_bid))
+    unmatched_to = max(0, total_to - _mapped_object_count(to_bid))
 
     return {
         "status": "compared",

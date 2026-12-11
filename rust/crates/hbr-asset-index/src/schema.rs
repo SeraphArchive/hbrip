@@ -161,6 +161,7 @@ CREATE TABLE IF NOT EXISTS media_file (
     linked_awb_path TEXT,
     catalog_address TEXT,
     content_md5 TEXT,
+    stream_awb_md5 TEXT,
     UNIQUE (installation_id, source, relative_path)
 );
 
