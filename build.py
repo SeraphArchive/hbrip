@@ -156,9 +156,9 @@ def smoke_worker_dir(worker_exe: Path):
     resp = json.loads(lines[0])
     if not resp.get("ok") or resp.get("result", {}).get("protocol") != "1.0":
         raise SystemExit(f"Worker smoke check failed: {resp}")
-    # Exercise bundled UnityPy/native texture decoding, zhconv, and the shipped schema.
+    # Exercise bundled UnityPy/native texture decoding and the shipped schema without loading legacy CLI.
     subprocess.run(
-        [str(worker_exe), "--legacy-cli", "--self-check"],
+        [str(worker_exe), "--self-check"],
         cwd=worker_exe.parent,
         timeout=90,
         check=True,

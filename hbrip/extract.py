@@ -1,8 +1,6 @@
 from __future__ import annotations
 import fnmatch, filecmp, os, pathlib, time
 from . import config  # noqa
-from .index import Index
-from .loader import BundleLoader
 from .naming import output_path_for, dedupe, Hierarchy, _CAB
 from . import exporters
 from .exporters.gameobject import export_hierarchy
@@ -234,6 +232,9 @@ def extract_bundle(target, db_path, out_root, types, path_glob=None, mesh_format
     if counts is not None:
         counts.setdefault("skipped_type", {})
         counts.setdefault("truncated", 0)
+    from .index import Index
+    from .loader import BundleLoader
+
     idx = Index(db_path, read_only=True)
     try:
         dep_map = None

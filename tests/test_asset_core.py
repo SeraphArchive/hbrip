@@ -987,3 +987,48 @@ def test_export_blocks_nonexistent_nested_game_subdir(tmp_path):
     assert res.returncode != 0
     assert json.loads(res.stdout)["error"]["code"] == "invalid_argument"
     assert not nested_game_out.exists()
+
+
+def test_worker_runtime_is_decoupled_from_legacy_modules(tmp_path):
+    """Verify worker self-check and scan_bundle/export/preview paths never import legacy [C]/[B] modules."""
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+
+    # 1. Worker `--self-check` passes cleanly without importing legacy CLI or index modules
+    sc = subprocess.run(
+        [sys.executable, "-m", "backends.unitypy.worker_entry", "--self-check"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert sc.returncode == 0, sc.stderr + sc.stdout
+    assert "Worker dependencies and MasterBin schema loaded." in sc.stdout
+
+    # 2. Live worker dispatch (`hello`, `scan_bundle`, helper imports) imports zero superseded modules
+    sample = tmp_path / "invalid.bundle"
+    sample.write_bytes(b"not-a-unity-bundle")
+    probe_code = (
+        "import json, pathlib, sys\n"
+        "from backends.unitypy import worker\n"
+        "from backends.unitypy.worker_entry import _FORBIDDEN_WORKER_MODULES\n"
+        "from hbrip import exporters, extract, lua, luadeobf, masterbin, naming, utf\n"
+        "guard = worker.PathGuard()\n"
+        f"guard.set_roots([{str(tmp_path)!r}])\n"
+        "cache = worker.BoundedEnvCache()\n"
+        "r_hello, _ = worker._dispatch({'protocol': '1.0', 'id': '1', 'method': 'hello', 'params': {}}, guard, cache)\n"
+        "assert r_hello['ok'] is True\n"
+        f"r_scan, _ = worker._dispatch({{'protocol': '1.0', 'id': '2', 'method': 'scan_bundle', 'params': {{'path': {str(sample)!r}}}}}, guard, cache)\n"
+        "assert r_scan['ok'] is False and r_scan['error']['code'] == 'unsupported_format'\n"
+        "leaked = sorted(m for m in _FORBIDDEN_WORKER_MODULES if m in sys.modules)\n"
+        "print(json.dumps({'leaked': leaked}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    leaked = json.loads(proc.stdout)["leaked"]
+    assert leaked == [], f"Worker runtime unexpectedly imported legacy modules: {leaked}"

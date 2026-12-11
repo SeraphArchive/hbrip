@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import struct
 import sys
@@ -25,6 +26,9 @@ import warnings
 
 PROTOCOL_VERSION = "1.0"
 WORKER_VERSION = "0.2.0"
+L1_PARSER_REVISION = 1
+
+_CAB_RE = re.compile(r"CAB-[0-9a-fA-F]+")
 
 _PROTO_OUT = sys.stdout
 _STDIO_ISOLATED = False
@@ -1319,66 +1323,162 @@ def _handle_extract_text_bytes(params: dict, guard: PathGuard, cache: BoundedEnv
     raise LookupError("matching TextAsset not found in bundle")
 
 
-def _handle_scan_bundle(params: dict, guard: PathGuard) -> dict:
-    from hbrip.index_engine import scan_bundle_unitypy
+def _scan_bundle_unitypy(bundle_path: pathlib.Path) -> list[dict]:
+    """Extract normalized L1 metadata dicts directly via UnityPy without importing legacy index modules."""
+    import hbrip.config  # noqa: F401  (sets fallback Unity version & FMOD stubs)
+    import UnityPy
+    from UnityPy.files.SerializedFile import SerializedFile as _UnitySerializedFile
 
+    sf_objects: dict[str, list[dict]] = {}
+    sf_meta: dict[str, tuple[int | None, str | None, int | None]] = {}
+    sf_exts: dict[str, list[dict]] = {}
+    sf_containers: dict[str, list[dict]] = {}
+
+    def _visit_file(fobj) -> None:
+        if hasattr(fobj, "files") and isinstance(fobj.files, dict):
+            for child in fobj.files.values():
+                _visit_file(child)
+        if isinstance(fobj, _UnitySerializedFile):
+            name = getattr(fobj, "name", None) or bundle_path.name
+            hdr = getattr(fobj, "header", None)
+            fmt_ver = getattr(hdr, "version", None)
+            u_ver = getattr(fobj, "unity_version", None)
+            plat = getattr(fobj, "target_platform", None)
+            plat_int = (
+                int(plat.value)
+                if hasattr(plat, "value")
+                else (int(plat) if isinstance(plat, int) else None)
+            )
+            sf_meta.setdefault(name, (fmt_ver, u_ver, plat_int))
+            sf_objects.setdefault(name, [])
+            sf_containers.setdefault(name, [])
+            if name not in sf_exts:
+                exts: list[dict] = []
+                for idx, ext in enumerate(getattr(fobj, "externals", []) or [], 1):
+                    epath = getattr(ext, "path", None) or getattr(ext, "name", None) or ""
+                    m = _CAB_RE.search(epath)
+                    cab = m.group(0) if m else None
+                    guid_raw = getattr(ext, "guid", None)
+                    guid = (
+                        guid_raw.hex()
+                        if isinstance(guid_raw, (bytes, bytearray))
+                        else (str(guid_raw) if guid_raw else None)
+                    )
+                    exts.append(
+                        {
+                            "ref_index": int(idx),
+                            "cab": cab,
+                            "path": epath or None,
+                            "guid": guid,
+                        }
+                    )
+                sf_exts[name] = exts
+
+    with open(bundle_path, "rb") as fh:
+        env = UnityPy.load(fh)
+
+        for top in env.files.values():
+            _visit_file(top)
+
+        for obj in env.objects:
+            sf = obj.assets_file
+            sf_name = getattr(sf, "name", None) if sf is not None else bundle_path.name
+            if sf_name not in sf_meta:
+                hdr = getattr(sf, "header", None) if sf is not None else None
+                sf_meta[sf_name] = (
+                    getattr(hdr, "version", None),
+                    getattr(sf, "unity_version", None) if sf is not None else None,
+                    None,
+                )
+                sf_objects.setdefault(sf_name, [])
+                sf_exts.setdefault(sf_name, [])
+                sf_containers.setdefault(sf_name, [])
+
+            cid = (
+                int(obj.type.value)
+                if hasattr(obj.type, "value")
+                else int(getattr(obj, "type_id", 0))
+            )
+            tname = obj.type.name if hasattr(obj.type, "name") else f"ClassID_{cid}"
+            byte_off = max(0, int(getattr(obj, "byte_start", 0) or 0))
+            byte_sz = max(0, int(getattr(obj, "byte_size", 0) or 0))
+            sf_objects[sf_name].append(
+                {
+                    "path_id": str(int(obj.path_id)),
+                    "class_id": cid,
+                    "byte_offset": byte_off,
+                    "byte_size": byte_sz,
+                }
+            )
+
+            if tname == "AssetBundle":
+                try:
+                    tt = obj.read_typetree()
+                except Exception as exc:  # noqa: BLE001
+                    raise ValueError(
+                        f"malformed AssetBundle container in {sf_name} (path_id={obj.path_id}): {exc}"
+                    ) from exc
+                if not isinstance(tt, dict):
+                    raise ValueError(
+                        f"malformed AssetBundle typetree in {sf_name} (path_id={obj.path_id}): expected dict"
+                    )
+                for entry in tt.get("m_Container", []) or []:
+                    if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+                        continue
+                    cpath = entry[0]
+                    info = entry[1] if isinstance(entry[1], dict) else {}
+                    asset_pptr = info.get("asset") or {}
+                    if isinstance(asset_pptr, dict) and "m_PathID" in asset_pptr:
+                        fref = int(asset_pptr.get("m_FileID", 0) or 0)
+                        pid = int(asset_pptr["m_PathID"])
+                        if cpath:
+                            sf_containers[sf_name].append(
+                                {
+                                    "container_path": str(cpath),
+                                    "target_file_ref": fref,
+                                    "target_path_id": str(pid),
+                                }
+                            )
+
+    if not sf_meta:
+        raise UnsupportedFormatError(
+            f"corrupt or unsupported Unity bundle: no SerializedFile found ({bundle_path.name})"
+        )
+
+    serialized_files: list[dict] = []
+    for name in sorted(sf_meta):
+        fmt_ver, u_ver, plat = sf_meta[name]
+        serialized_files.append(
+            {
+                "internal_name": name,
+                "format_version": int(fmt_ver or 0),
+                "unity_version": u_ver or "",
+                "target_platform": int(plat or 0),
+                "objects": sf_objects.get(name, []),
+                "external_refs": sf_exts.get(name, []),
+                "containers": sf_containers.get(name, []),
+            }
+        )
+    return serialized_files
+
+
+def _handle_scan_bundle(params: dict, guard: PathGuard) -> dict:
     bundle_path = guard.check_read(params["path"])
     if not bundle_path.is_file():
         raise FileNotFoundError(f"bundle file not found: {bundle_path}")
     st_before = bundle_path.stat()
-    res = scan_bundle_unitypy(bundle_path)
+    serialized_files = _scan_bundle_unitypy(bundle_path)
     st_after = bundle_path.stat()
     if (st_after.st_size, st_after.st_mtime_ns) != (st_before.st_size, st_before.st_mtime_ns):
         raise FileMutatedError(f"bundle file mutated during scan: {bundle_path}")
-    if not res.serialized_files:
-        raise UnsupportedFormatError(
-            "corrupt or unsupported Unity bundle: no SerializedFile found"
-        )
-
-    serialized_files = []
-    for sf in res.serialized_files:
-        serialized_files.append(
-            {
-                "internal_name": sf.internal_name,
-                "format_version": int(sf.format_version or 0),
-                "unity_version": sf.unity_version or "",
-                "target_platform": int(sf.target_platform or 0),
-                "objects": [
-                    {
-                        "path_id": str(pid),
-                        "class_id": int(cid),
-                        "byte_offset": max(0, int(off)),
-                        "byte_size": max(0, int(sz)),
-                    }
-                    for pid, cid, off, sz in sf.objects
-                ],
-                "external_refs": [
-                    {
-                        "ref_index": int(ridx),
-                        "cab": cab,
-                        "path": p,
-                        "guid": guid,
-                    }
-                    for ridx, cab, p, guid in sf.external_refs
-                ],
-                "containers": [
-                    {
-                        "container_path": cpath,
-                        "target_file_ref": int(fref),
-                        "target_path_id": str(pid),
-                    }
-                    for cpath, fref, pid in sf.containers
-                ],
-            }
-        )
     return {
         "scan": {
             "path": str(bundle_path),
             "unityfs_version": 0,
             "flags": 0,
             "serialized_files": serialized_files,
-            "backend": res.backend,
-            "parser_revision": res.parser_revision,
+            "backend": "unitypy",
+            "parser_revision": L1_PARSER_REVISION,
         }
     }
 
