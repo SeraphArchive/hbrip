@@ -1,18 +1,18 @@
 //! Native Rust CLI for `hbrip` (03 §7).
 //!
-//! * `--help`, `discover`, `catalog`, `search`, `browse`, `metadata`, `index`,
-//!   `versions`, `diff`, `media`, `cdn`, `components`, and `serve`/`server` run
-//!   natively without starting Python.
-//! * `preview`, `export`, and catalog-backed `masterdata query` start the persistent
-//!   Python UnityPy Worker lazily on demand.
-//! * Legacy plain commands (`unpack`, `scripts`, `translation`, `images`, `models`,
-//!   `text`, `fonts`, `prefabs`, `data`, `audio`, `movies`), `advanced ...`, legacy
-//!   flag forms of `index`/`media`/`catalog`, and legacy `<game> <out>` delegate
-//!   cleanly to the Python `hbrip` pipeline.
+//! * All asset-core commands (`discover`, `catalog`, `search`, `browse`, `metadata`,
+//!   `index`, `versions`, `diff`, `media`, `cdn`, `components`, `serve`/`server`),
+//!   plain batch commands (`unpack`, `scripts`, `translation`, `images`, `models`,
+//!   `text`, `fonts`, `prefabs`, `data`, `audio`, `movies`), `advanced ...`,
+//!   `make-langpack`, `masterbin-schema`, and bare `<game> <out>` run natively in Rust.
+//! * The persistent Python UnityPy Worker is started lazily on demand ONLY when
+//!   Unity bundle object decoding/preview/export is needed.
+
+mod legacy_native;
 
 use std::env;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use hbr_asset_core::{
@@ -27,25 +27,7 @@ use hbr_asset_types::{
 };
 use hbr_masterdata::MasterSchema;
 use hbr_media::{inspect_media_file, scan_and_pair_sound_dir, DEFAULT_HCA_KEYCODE};
-use hbr_unity_backend::{discover_python, UnityWorkerClient};
-
-const LEGACY_PLAIN_COMMANDS: &[&str] = &[
-    "unpack",
-    "scripts",
-    "translation",
-    "images",
-    "models",
-    "text",
-    "fonts",
-    "prefabs",
-    "data",
-    "audio",
-    "movies",
-    "extract",
-    "gamedata",
-    "make-langpack",
-    "masterbin-schema",
-];
+use hbr_unity_backend::UnityWorkerClient;
 
 const NATIVE_COMMANDS: &[&str] = &[
     "discover",
@@ -64,6 +46,22 @@ const NATIVE_COMMANDS: &[&str] = &[
     "server",
     "serve",
     "components",
+    "unpack",
+    "scripts",
+    "translation",
+    "images",
+    "models",
+    "text",
+    "fonts",
+    "prefabs",
+    "data",
+    "audio",
+    "movies",
+    "extract",
+    "gamedata",
+    "make-langpack",
+    "masterbin-schema",
+    "advanced",
 ];
 
 fn print_help() {
@@ -72,7 +70,7 @@ fn print_help() {
 
 native asset-core commands (no Python required unless Unity decoding is needed):
   discover      discover Heaven Burns Red installations
-  catalog       open effective Catalog (L0), resolve bundle sources, and update index
+  catalog       open effective Catalog (L0), resolve bundle sources, and emit manifests/projections
   search        keyset-paginated search across addresses, bundles, objects, or media
   browse        alias for `search` (zero-Python asset browsing)
   metadata      inspect asset/bundle/object/media metadata and dependency availability
@@ -82,28 +80,40 @@ native asset-core commands (no Python required unless Unity decoding is needed):
   versions      inspect indexed versions: `list`, `diff`
   diff          alias for `versions diff` (zero-Python version comparison)
   masterdata    MasterBin schema, table query (JSON/CSV), and semantic diff
-  media         inspect or scan Sound/ CRIWARE ACB/AWB/USM files
-  cdn           opt-in CDN fetch (§4.1, disabled by default): `fetch`, `fetch-catalog`
+  media         inspect, scan, or batch-decode Sound/ CRIWARE ACB/AWB/USM files
+  cdn           opt-in CDN fetch (disabled by default): `fetch`, `fetch-catalog`
   serve         run JSON-RPC 2.0 server (`--stdio`, `--listen [endpoint]`, or `--ping [endpoint]`)
   server        alias for `serve`
   components    inspect optional components (`status`) or install offline archive (`install`)
 
-legacy batch commands (delegated to Python hbrip runtime for full backward compatibility):
-  unpack, scripts, translation, images, models, text, fonts, prefabs, data, audio, movies
-  advanced <subcommand> ...
+plain extraction commands:
+  unpack        everything: assets, audio, and movies
+  scripts       Lua scripts and master data
+  translation   localization files, grouped by language
+  images        textures and sprites as PNG (scans every bundle once first)
+  models        meshes (scans every bundle once first)
+  text          every text asset, not just scripts (scans every bundle once first)
+  fonts         fonts (scans every bundle once first)
+  prefabs       prefab hierarchies with their components (scans every bundle once first)
+  data          configs and other asset data (scans every bundle once first)
+  audio         cue-named audio, no movies
+  movies        movies only, no audio
+
+advanced & shorthand invocations:
+  advanced <subcommand> ...   flag-based index, extract, catalog, gamedata, translation, make-langpack, masterbin-schema, media
   hbrip <game folder> <output folder>"#
     );
 }
 
 #[derive(Default, Clone, Debug)]
-struct GlobalOpts {
-    data_dir: Option<PathBuf>,
-    db_path: Option<PathBuf>,
-    json: bool,
-    read_only: bool,
+pub(crate) struct GlobalOpts {
+    pub(crate) data_dir: Option<PathBuf>,
+    pub(crate) db_path: Option<PathBuf>,
+    pub(crate) json: bool,
+    pub(crate) read_only: bool,
 }
 
-fn storage_from_global(global: &GlobalOpts) -> StoragePaths {
+pub(crate) fn storage_from_global(global: &GlobalOpts) -> StoragePaths {
     let mut storage = match &global.data_dir {
         Some(d) => StoragePaths::from_root(d),
         None => StoragePaths::default_os_paths(),
@@ -114,7 +124,7 @@ fn storage_from_global(global: &GlobalOpts) -> StoragePaths {
     storage
 }
 
-fn build_core(global: &GlobalOpts) -> AssetResult<Arc<AssetCore>> {
+pub(crate) fn build_core(global: &GlobalOpts) -> AssetResult<Arc<AssetCore>> {
     let storage = storage_from_global(global);
     let worker_config = UnityWorkerClient::discover(&storage.components_dir, &[]);
     let cfg = AssetCoreConfig {
@@ -126,7 +136,7 @@ fn build_core(global: &GlobalOpts) -> AssetResult<Arc<AssetCore>> {
     AssetCore::new(cfg)
 }
 
-fn emit_err(err: &AssetError, json_mode: bool) -> ExitCode {
+pub(crate) fn emit_err(err: &AssetError, json_mode: bool) -> ExitCode {
     if json_mode {
         if let Ok(s) = serde_json::to_string_pretty(&serde_json::json!({
             "error": {
@@ -159,7 +169,7 @@ fn emit_err(err: &AssetError, json_mode: bool) -> ExitCode {
     }
 }
 
-fn take_opt(args: &[String], i: &mut usize, flag: &str) -> AssetResult<String> {
+pub(crate) fn take_opt(args: &[String], i: &mut usize, flag: &str) -> AssetResult<String> {
     if *i + 1 >= args.len() {
         return Err(AssetError::invalid_argument(format!(
             "option {flag} requires a value"
@@ -169,7 +179,7 @@ fn take_opt(args: &[String], i: &mut usize, flag: &str) -> AssetResult<String> {
     Ok(args[*i].clone())
 }
 
-fn has_flag(args: &[String], flag: &str) -> bool {
+pub(crate) fn has_flag(args: &[String], flag: &str) -> bool {
     let prefix = format!("{flag}=");
     args.iter().any(|a| a == flag || a.starts_with(&prefix))
 }
@@ -228,172 +238,19 @@ fn extract_native_globals(mut global: GlobalOpts, args: &[String]) -> AssetResul
     Ok((global, rest))
 }
 
-fn delegate_legacy_python(
-    legacy_argv: &[String],
-    global: &GlobalOpts,
-    storage: &StoragePaths,
-) -> ExitCode {
-    let mut search_roots = vec![storage.components_dir.join("unitypy")];
-    if let Ok(cwd) = env::current_dir() {
-        search_roots.push(cwd.clone());
-        if let Some(p) = cwd.parent() {
-            search_roots.push(p.to_path_buf());
-        }
-    }
-    if let Ok(exe) = env::current_exe() {
-        let mut cur = exe.parent().map(Path::to_path_buf);
-        for _ in 0..6 {
-            if let Some(d) = cur {
-                search_roots.push(d.clone());
-                cur = d.parent().map(Path::to_path_buf);
-            }
-        }
-    }
-
-    // Forward leading --db / --json for legacy subcommands that accept them
-    let mut forward_args: Vec<String> = legacy_argv.to_vec();
-    let first_cmd = legacy_argv.first().map(String::as_str);
-    if let Some(db) = &global.db_path {
-        if matches!(first_cmd, Some("index" | "extract" | "gamedata"))
-            && !has_flag(&forward_args, "--db")
-        {
-            forward_args.push("--db".to_string());
-            forward_args.push(db.to_string_lossy().into_owned());
-        }
-    }
-    if global.json
-        && matches!(first_cmd, Some("index" | "catalog"))
-        && !has_flag(&forward_args, "--json")
-    {
-        forward_args.push("--json".to_string());
-    }
-
-    // Prefer installed directory-based UnityPy Worker component (`--legacy-cli`)
-    let comp_worker = storage.components_dir.join("unitypy").join(if cfg!(windows) {
-        "hbrip-unitypy-worker.exe"
-    } else {
-        "hbrip-unitypy-worker"
-    });
-    if comp_worker.is_file() {
-        let mut cmd = Command::new(&comp_worker);
-        cmd.arg("--legacy-cli").args(&forward_args);
-        if let Some(dd) = &global.data_dir {
-            cmd.env("HBRIP_DATA_DIR", dd);
-        }
-        match cmd.status() {
-            Ok(st) => return ExitCode::from(st.code().unwrap_or(1) as u8),
-            Err(e) => {
-                eprintln!("hbrip: failed to run {}: {e}", comp_worker.display());
-                return ExitCode::from(1);
-            }
-        }
-    }
-
-    let Some(python) = discover_python(&search_roots) else {
-        return emit_err(
-            &AssetError::component_missing(
-                "unitypy-worker",
-                "Python runtime not found for legacy batch command",
-            ),
-            global.json,
-        );
-    };
-
-    let mut cmd = Command::new(&python);
-    cmd.arg("-m")
-        .arg("hbrip.cli")
-        .args(&forward_args)
-        .env("PYTHONUTF8", "1")
-        .env("PYTHONIOENCODING", "utf-8");
-    if let Some(dd) = &global.data_dir {
-        cmd.env("HBRIP_DATA_DIR", dd);
-    }
-    // Ensure repo root is on PYTHONPATH if running from rust/target/...
-    for r in &search_roots {
-        if r.join("hbrip").join("cli.py").is_file() {
-            cmd.env("PYTHONPATH", r);
-            break;
-        }
-    }
-    match cmd.status() {
-        Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
-        Err(e) => {
-            eprintln!("hbrip: failed to invoke Python CLI ({}): {e}", python.display());
-            ExitCode::from(1)
-        }
-    }
-}
-
-fn should_delegate_legacy(rest: &[String]) -> bool {
+/// Return `true` when `rest` is a bare two-folder invocation (`hbrip <game> <out>`).
+fn is_bare_two_folder_invocation(rest: &[String]) -> bool {
     let Some(first) = rest.first().map(String::as_str) else {
         return false;
     };
-    if first == "advanced" || LEGACY_PLAIN_COMMANDS.contains(&first) {
-        return true;
+    if first.starts_with('-') || NATIVE_COMMANDS.contains(&first) {
+        return false;
     }
-    if !first.starts_with('-') && !NATIVE_COMMANDS.contains(&first) {
-        // Legacy 2-folder invocation: `hbrip <game> <out>` only when `first` is an
-        // existing filesystem path OR a second positional argument is provided.
-        // Single unknown words like `hbrip typo` fail natively as unknown command (exit 2).
-        let has_second_positional = rest
-            .get(1)
-            .map(|s| !s.starts_with('-'))
-            .unwrap_or(false);
-        return Path::new(first).exists() || has_second_positional;
-    }
-    if first == "catalog"
-        && (has_flag(rest, "--out")
-            || has_flag(rest, "--resource-locations")
-            || has_flag(rest, "--bundle-dependencies")
-            || has_flag(rest, "--bundle-sources"))
-    {
-        return true;
-    }
-    fn first_subcommand_skipping_globals(args: &[String]) -> Option<&str> {
-        let mut i = 1usize;
-        while i < args.len() {
-            let a = args[i].as_str();
-            if a == "--data-dir" || a == "--db" {
-                i += 2;
-                continue;
-            }
-            if a.starts_with("--data-dir=")
-                || a.starts_with("--db=")
-                || a == "--json"
-                || a == "--read-only"
-            {
-                i += 1;
-                continue;
-            }
-            return Some(a);
-        }
-        None
-    }
-
-    if first == "media" {
-        if let Some(sub) = first_subcommand_skipping_globals(rest) {
-            if !matches!(sub, "info" | "scan" | "-h" | "--help") {
-                return true;
-            }
-        }
-        if has_flag(rest, "--ledger") || has_flag(rest, "--out") || has_flag(rest, "--sound") {
-            return true;
-        }
-    }
-    if first == "index" {
-        if let Some(sub) = first_subcommand_skipping_globals(rest) {
-            if !matches!(sub, "status" | "build" | "gc" | "vacuum" | "-h" | "--help") {
-                return true;
-            }
-        } else if has_flag(rest, "--db") {
-            // `hbrip index --db x.db` with no native subcommand -> legacy Python index
-            return true;
-        }
-        if has_flag(rest, "--bundles") {
-            return true;
-        }
-    }
-    false
+    let has_second_positional = rest
+        .get(1)
+        .map(|s| !s.starts_with('-'))
+        .unwrap_or(false);
+    Path::new(first).exists() || has_second_positional
 }
 
 fn main() -> ExitCode {
@@ -429,15 +286,71 @@ fn main() -> ExitCode {
         }
     }
 
-    if should_delegate_legacy(&after_leading) {
-        let storage = storage_from_global(&leading_global);
-        return delegate_legacy_python(&after_leading, &leading_global, &storage);
+    // Handle `advanced <subcommand> ...` natively
+    let (from_advanced, effective_args): (bool, &[String]) = if after_leading[0] == "advanced" {
+        let tail = &after_leading[1..];
+        if tail.is_empty() || tail[0] == "-h" || tail[0] == "--help" {
+            legacy_native::print_advanced_help();
+            return ExitCode::SUCCESS;
+        }
+        (true, tail)
+    } else {
+        (false, &after_leading[..])
+    };
+
+    // Bare two-folder shorthand: `hbrip <game> <out>`
+    if !from_advanced && is_bare_two_folder_invocation(effective_args) {
+        return legacy_native::run_legacy_all_mode(&leading_global, effective_args);
     }
 
-    let (global, rest) = match extract_native_globals(leading_global.clone(), &after_leading) {
+    let first_cmd = effective_args[0].as_str();
+    let first_sub = &effective_args[1..];
+
+    // Plain commands (`unpack`, `scripts`, `images`..`movies`, and non-legacy-flag `translation`/`audio`)
+    if !from_advanced
+        && legacy_native::PLAIN_COMMANDS.contains(&first_cmd)
+        && !(matches!(first_cmd, "translation" | "audio")
+            && legacy_native::has_legacy_overlap_flags(first_sub))
+    {
+        return legacy_native::run_plain_command(&leading_global, first_cmd, first_sub);
+    }
+
+    // Native flag-based batch / manifest / projection / schema / langpack commands
+    let wants_adv_help = from_advanced
+        && (first_sub.is_empty() || first_sub.iter().any(|a| a == "-h" || a == "--help"));
+    match first_cmd {
+        "catalog" if wants_adv_help || legacy_native::is_catalog_manifest_mode(first_sub) => {
+            return legacy_native::cmd_catalog_manifest_mode(first_sub);
+        }
+        "index" if wants_adv_help || legacy_native::is_index_flag_mode(first_sub) => {
+            return legacy_native::cmd_index_flags(&leading_global, first_sub);
+        }
+        "media" if wants_adv_help || legacy_native::is_media_batch_mode(first_sub) => {
+            return legacy_native::cmd_media_batch_flags(&leading_global, first_sub);
+        }
+        "audio" => {
+            return legacy_native::cmd_media_batch_flags(&leading_global, first_sub);
+        }
+        "gamedata" | "translation" => {
+            return legacy_native::cmd_preset_flags(&leading_global, first_cmd, first_sub);
+        }
+        "extract" => {
+            return legacy_native::cmd_extract_flags(&leading_global, first_sub);
+        }
+        "make-langpack" => {
+            return legacy_native::cmd_make_langpack(first_sub);
+        }
+        "masterbin-schema" => {
+            return legacy_native::cmd_masterbin_schema(first_sub);
+        }
+        _ => {}
+    }
+
+    let (global, raw_rest) = match extract_native_globals(leading_global.clone(), effective_args) {
         Ok(v) => v,
         Err(e) => return emit_err(&e, leading_global.json),
     };
+    let rest = normalize_eq_flags(&raw_rest);
 
     if rest.is_empty() || rest[0] == "-h" || rest[0] == "--help" {
         print_help();
@@ -470,6 +383,39 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => emit_err(&e, global.json),
     }
+}
+
+/// Split `--flag=value` tokens into `["--flag", "value"]` for native commands so every
+/// option accepts both `--flag value` and `--flag=value` (stopping after `--`).
+fn normalize_eq_flags(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut passthrough = false;
+    for arg in args {
+        if passthrough {
+            out.push(arg.clone());
+            continue;
+        }
+        if arg == "--" {
+            passthrough = true;
+            out.push(arg.clone());
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("--") {
+            if let Some((flag, val)) = rest.split_once('=') {
+                if !flag.is_empty()
+                    && flag
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    out.push(format!("--{flag}"));
+                    out.push(val.to_string());
+                    continue;
+                }
+            }
+        }
+        out.push(arg.clone());
+    }
+    out
 }
 
 fn cmd_discover(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
@@ -1234,7 +1180,7 @@ fn cmd_versions_diff(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
                         .map_err(|_| AssetError::invalid_argument("invalid --to"))?,
                 )
             }
-            "--limit" => {
+            "--limit" | "--max-items" => {
                 limit = take_opt(args, &mut i, "--limit")?
                     .parse()
                     .map_err(|_| AssetError::invalid_argument("invalid --limit"))?
@@ -1274,14 +1220,16 @@ fn cmd_versions_diff(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
         println!("{}", serde_json::to_string_pretty(&diff).unwrap());
     } else {
         println!(
-            "diff v{fv} -> v{tv}: bundles +{} -{} ~{} (={}); addresses +{} -{} ~{}",
+            "diff v{fv} -> v{tv}: bundles +{} -{} ~{} (={}); addresses +{} -{} ~{}; deps +{} -{}",
             diff.bundles_added.len(),
             diff.bundles_removed.len(),
             diff.bundles_changed.len(),
             diff.bundles_unchanged,
             diff.addresses_added,
             diff.addresses_removed,
-            diff.addresses_changed
+            diff.addresses_changed,
+            diff.dependencies_added,
+            diff.dependencies_removed
         );
     }
     Ok(())
@@ -1920,53 +1868,48 @@ mod tests {
     }
 
     #[test]
-    fn legacy_routing_handles_flags_and_unknown_commands() {
-        // Legacy commands & flags delegate
-        assert!(should_delegate_legacy(&s(&["unpack", "a", "b"])));
-        assert!(should_delegate_legacy(&s(&["extract", "--bundles", "b"])));
-        assert!(should_delegate_legacy(&s(&["gamedata", "--game", "g"])));
-        assert!(should_delegate_legacy(&s(&["make-langpack", "--help"])));
-        assert!(should_delegate_legacy(&s(&["masterbin-schema", "--help"])));
-        assert!(should_delegate_legacy(&s(&["advanced", "catalog"])));
-        assert!(should_delegate_legacy(&s(&["index", "--game", "g"])));
-        assert!(should_delegate_legacy(&s(&["index", "--aa", "aa"])));
-        assert!(should_delegate_legacy(&s(&["index", "--status"])));
-        assert!(should_delegate_legacy(&s(&["index", "--gc"])));
-        assert!(should_delegate_legacy(&s(&["index", "--db", "x.db", "--status"])));
-        assert!(should_delegate_legacy(&s(&["index", "build", "--bundles=a"])));
-        assert!(should_delegate_legacy(&s(&["media", "--sound", "s", "--out", "o"])));
-        assert!(should_delegate_legacy(&s(&["media", "scan", "s", "--ledger=l"])));
-        assert!(should_delegate_legacy(&s(&["catalog", "--out=dir"])));
-        assert!(should_delegate_legacy(&s(&["catalog", "--resource-locations"])));
-        assert!(should_delegate_legacy(&s(&["game_dir", "out_dir"])));
+    fn native_routing_disambiguates_modes_and_unknown_commands() {
+        assert!(legacy_native::is_catalog_manifest_mode(&s(&["--out=dir"])));
+        assert!(legacy_native::is_catalog_manifest_mode(&s(&["--resource-locations"])));
+        assert!(!legacy_native::is_catalog_manifest_mode(&s(&["--no-local-list"])));
 
-        // Native commands stay native (zero Python!)
-        assert!(!should_delegate_legacy(&s(&["discover"])));
-        assert!(!should_delegate_legacy(&s(&["browse", "--prefix", "Assets/"])));
-        assert!(!should_delegate_legacy(&s(&["diff", "--from", "1", "--to", "2"])));
-        assert!(!should_delegate_legacy(&s(&["serve", "--stdio"])));
-        assert!(!should_delegate_legacy(&s(&["index", "status"])));
-        assert!(!should_delegate_legacy(&s(&["index", "--json", "status"])));
-        assert!(!should_delegate_legacy(&s(&["index", "--db", "x.db", "status"])));
-        assert!(!should_delegate_legacy(&s(&["index", "build", "--limit", "10"])));
-        assert!(!should_delegate_legacy(&s(&["index", "gc", "--vacuum"])));
-        assert!(!should_delegate_legacy(&s(&["index", "vacuum"])));
-        assert!(!should_delegate_legacy(&s(&["media", "info", "a.acb"])));
-        assert!(!should_delegate_legacy(&s(&["media", "--json", "info", "a.acb"])));
-        assert!(!should_delegate_legacy(&s(&["catalog", "--no-local-list"])));
+        assert!(legacy_native::is_index_flag_mode(&s(&["--game", "g"])));
+        assert!(legacy_native::is_index_flag_mode(&s(&["--status"])));
+        assert!(legacy_native::is_index_flag_mode(&s(&["--db", "x.db", "--status"])));
+        assert!(legacy_native::is_index_flag_mode(&s(&["build", "--bundles=a"])));
+        assert!(!legacy_native::is_index_flag_mode(&s(&["status"])));
+        assert!(!legacy_native::is_index_flag_mode(&s(&["--json", "status"])));
+        assert!(!legacy_native::is_index_flag_mode(&s(&["build", "--limit", "10"])));
+        assert!(!legacy_native::is_index_flag_mode(&s(&["gc", "--vacuum"])));
+        assert!(!legacy_native::is_index_flag_mode(&s(&["vacuum"])));
 
-        // Single unknown command typo must NOT delegate to Python
-        assert!(!should_delegate_legacy(&s(&["definitely_not_a_cmd_xyz"])));
+        assert!(legacy_native::is_media_batch_mode(&s(&["--sound", "s", "--out", "o"])));
+        assert!(legacy_native::is_media_batch_mode(&s(&["scan", "s", "--ledger=l"])));
+        assert!(!legacy_native::is_media_batch_mode(&s(&["info", "a.acb"])));
+        assert!(!legacy_native::is_media_batch_mode(&s(&["--json", "info", "a.acb"])));
+
+        assert!(legacy_native::has_legacy_overlap_flags(&s(&["--aa", "dir"])));
+        assert!(legacy_native::has_legacy_overlap_flags(&s(&["--audio-format", "wav"])));
+        assert!(!legacy_native::has_legacy_overlap_flags(&s(&["game", "out", "--format", "wav"])));
+
+        assert!(is_bare_two_folder_invocation(&s(&["game_dir", "out_dir"])));
+        assert!(!is_bare_two_folder_invocation(&s(&["definitely_not_a_cmd_xyz"])));
+        assert!(!is_bare_two_folder_invocation(&s(&["unpack", "a", "b"])));
+
+        assert_eq!(
+            legacy_native::data_command_types(),
+            vec!["AnimationClip", "Material", "MonoBehaviour", "ScriptableObject"]
+        );
     }
 
     #[test]
-    fn leading_globals_extracted_before_legacy_check() {
+    fn leading_globals_extracted_before_command_dispatch() {
         let (g, rest) =
             split_leading_globals(&s(&["--data-dir", "my_data", "--json", "index", "--status"]))
                 .unwrap();
         assert_eq!(g.data_dir, Some(PathBuf::from("my_data")));
         assert!(g.json);
         assert_eq!(rest, s(&["index", "--status"]));
-        assert!(should_delegate_legacy(&rest));
+        assert!(legacy_native::is_index_flag_mode(&rest[1..]));
     }
 }

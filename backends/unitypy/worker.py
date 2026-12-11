@@ -355,6 +355,10 @@ class BoundedEnvCache:
 
     @staticmethod
     def _fingerprint(paths: list[pathlib.Path], dep_fingerprint: str) -> tuple[tuple, int]:
+        import hbrip.config  # noqa: F401
+        import UnityPy
+
+        unity_ver = getattr(UnityPy.config, "FALLBACK_UNITY_VERSION", "")
         items = []
         total_size = 0
         for p in paths:
@@ -363,7 +367,7 @@ class BoundedEnvCache:
             items.append((str(p), sz, st.st_mtime_ns))
             total_size += sz
         items.sort()
-        return (dep_fingerprint, tuple(items)), total_size
+        return (dep_fingerprint, unity_ver, tuple(items)), total_size
 
     def _evict_to_budget(self, incoming_bytes: int = 0, reserve_slot: bool = False) -> None:
         max_len = max(0, self.max_entries - 1) if reserve_slot else self.max_entries
@@ -957,11 +961,20 @@ def _handle_export(params: dict, guard: PathGuard, cache: BoundedEnvCache) -> di
     explicit_types = bool(types)
     type_set = set(types) if explicit_types else set(exporters.supported_types())
     path_glob = params.get("path_glob")
+    raw_path_set = params.get("path_set")
+    if raw_path_set is None:
+        norm_path_set: set[str] | None = None
+    elif isinstance(raw_path_set, (list, tuple, set, frozenset)):
+        norm_path_set = {str(p).replace("\\", "/").lower() for p in raw_path_set if isinstance(p, str)}
+    else:
+        raise ValueError("path_set must be a list of strings")
     internal_id = params.get("internal_id")
     mesh_format = params.get("mesh_format") or "glb"
     raw_only = bool(params.get("raw_only", False))
     allow_raw_fallback = bool(params.get("allow_raw_fallback", False))
     dep_fp = str(params.get("dep_fingerprint") or "")
+    schema_override = params.get("schema")
+    unity_version_override = params.get("unity_version")
 
     obj_spec = params.get("object") if isinstance(params.get("object"), dict) else None
     raw_pid = params.get("target_path_id")
@@ -1001,10 +1014,79 @@ def _handle_export(params: dict, guard: PathGuard, cache: BoundedEnvCache) -> di
             "exported_files": [str(dst)],
             "exported_rel_files": [rel],
             "skipped_files": [],
+            "skipped_records": [],
+            "skipped_types": {},
             "counts": {"raw": 1},
         }
 
+    if schema_override is not None:
+        if (
+            not isinstance(schema_override, dict)
+            or not isinstance(schema_override.get("classes"), dict)
+            or not isinstance(schema_override.get("enums"), list)
+        ):
+            raise ValueError("invalid MasterBin schema object")
+
     # Load closure ONCE via cache and obtain target_bundle's SerializedFile names directly.
+    import UnityPy
+    from hbrip.exporters import text as text_exporter
+
+    prev_schema = text_exporter.ACTIVE_SCHEMA
+    prev_unity_ver = UnityPy.config.FALLBACK_UNITY_VERSION
+    if schema_override is not None:
+        text_exporter.ACTIVE_SCHEMA = schema_override
+    if isinstance(unity_version_override, str) and unity_version_override.strip():
+        UnityPy.config.FALLBACK_UNITY_VERSION = unity_version_override.strip()
+
+    try:
+        return _handle_export_loaded(
+            target_bundle=target_bundle,
+            dep_bundles=dep_bundles,
+            all_paths=all_paths,
+            staging_dir=staging_dir,
+            explicit_types=explicit_types,
+            type_set=type_set,
+            path_glob=path_glob,
+            norm_path_set=norm_path_set,
+            norm_internal_base=norm_internal_base,
+            norm_internal_sub=norm_internal_sub,
+            target_path_id=target_path_id,
+            target_sf=target_sf,
+            mesh_format=mesh_format,
+            raw_only=raw_only,
+            allow_raw_fallback=allow_raw_fallback,
+            dep_fp=dep_fp,
+            cache=cache,
+            exporters=exporters,
+            hbr_extract=hbr_extract,
+        )
+    finally:
+        text_exporter.ACTIVE_SCHEMA = prev_schema
+        UnityPy.config.FALLBACK_UNITY_VERSION = prev_unity_ver
+
+
+def _handle_export_loaded(
+    *,
+    target_bundle: pathlib.Path,
+    dep_bundles: list[pathlib.Path],
+    all_paths: list[pathlib.Path],
+    staging_dir: pathlib.Path,
+    explicit_types: bool,
+    type_set: set[str],
+    path_glob: str | None,
+    norm_path_set: set[str] | None,
+    norm_internal_base: str | None,
+    norm_internal_sub: str | None,
+    target_path_id: int | None,
+    target_sf: str | None,
+    mesh_format: str,
+    raw_only: bool,
+    allow_raw_fallback: bool,
+    dep_fp: str,
+    cache: BoundedEnvCache,
+    exporters,
+    hbr_extract,
+) -> dict:
     env, _, cabs_by_path = cache.get_or_load_with_cabs(all_paths, dep_fp)
     target_cabs = set(cabs_by_path.get(str(target_bundle), ()))
     if not target_cabs:
@@ -1034,6 +1116,8 @@ def _handle_export(params: dict, guard: PathGuard, cache: BoundedEnvCache) -> di
     written: list[str] = []
     written_set: set[str] = set()
     skipped: list[str] = []
+    skipped_records: list[list[str]] = []
+    skipped_types: dict[str, int] = {}
     counts: dict[str, int] = {}
     subassets: dict[str, dict] = {}
 
@@ -1077,18 +1161,18 @@ def _handle_export(params: dict, guard: PathGuard, cache: BoundedEnvCache) -> di
         _record_written(raw_dst)
         counts[tname] = counts.get(tname, 0) + 1
 
-    # Only apply path_glob when not using explicit ObjectKey or internal_id filtering,
-    # and only when it looks like a container path or wildcard.
+    # Only apply path_glob when not using explicit ObjectKey or internal_id filtering.
     norm_glob = None
-    if target_path_id is None and norm_internal_base is None and path_glob:
-        g = str(path_glob).replace("\\", "/")
-        if "/" in g or "*" in g or "?" in g:
+    if target_path_id is None and norm_internal_base is None and path_glob is not None:
+        g = str(path_glob).replace("\\", "/").strip()
+        if g:
             norm_glob = g.lower()
 
     is_narrow_target = (
         target_path_id is not None
         or norm_internal_base is not None
         or norm_glob is not None
+        or norm_path_set is not None
     )
     go_export = not explicit_types or "GameObject" in type_set
     matched_target_object = False
@@ -1117,9 +1201,19 @@ def _handle_export(params: dict, guard: PathGuard, cache: BoundedEnvCache) -> di
                     cpath_low != norm_glob and not fnmatch.fnmatch(cpath_low, norm_glob)
                 ):
                     continue
+            if norm_path_set is not None:
+                if cpath_low not in norm_path_set:
+                    continue
 
         if target_path_id is not None:
             matched_target_object = True
+            if raw_only:
+                try:
+                    _export_raw_object(obj, t)
+                except Exception as exc:
+                    skipped.append(f"{t}:{obj.path_id}:{exc}")
+                    skipped_records.append([t, cpath, f"{type(exc).__name__}: {exc}"])
+                continue
 
         # Type filtering: allow unknown/unsupported types through when explicitly
         # targeted (or explicitly listed in `types`) and `allow_raw_fallback` is set.
@@ -1129,10 +1223,15 @@ def _handle_export(params: dict, guard: PathGuard, cache: BoundedEnvCache) -> di
         elif t not in type_set:
             if not (allow_raw_fallback and is_narrow_target and t != "AssetBundle"):
                 if target_path_id is not None:
-                    skipped.append(
-                        f"{t}:{obj.path_id}:unsupported object type {t} "
+                    reason = (
+                        f"unsupported object type {t} "
                         "(enable allow_raw_fallback for raw bytes)"
                     )
+                    skipped.append(f"{t}:{obj.path_id}:{reason}")
+                    skipped_records.append([t, cpath, reason])
+                    skipped_types[t] = skipped_types.get(t, 0) + 1
+                else:
+                    skipped_types[t] = skipped_types.get(t, 0) + 1
                 continue
 
         if t == "GameObject":
@@ -1158,9 +1257,13 @@ def _handle_export(params: dict, guard: PathGuard, cache: BoundedEnvCache) -> di
                         _export_raw_object(obj, t)
                         continue
                     except Exception as raw_exc:
+                        hbr_extract._prune_empty_dirs(dst.parent, staging_dir)
                         skipped.append(f"{t}:{obj.path_id}:{exc}; raw fallback failed: {raw_exc}")
+                        skipped_records.append([t, cpath, f"{type(exc).__name__}: {exc}"])
                         continue
+                hbr_extract._prune_empty_dirs(dst.parent, staging_dir)
                 skipped.append(f"{t}:{obj.path_id}:{exc}")
+                skipped_records.append([t, cpath, f"{type(exc).__name__}: {exc}"])
             continue
 
         if target_path_id is None and t in ("MonoBehaviour", "ScriptableObject") and go_export:
@@ -1175,11 +1278,17 @@ def _handle_export(params: dict, guard: PathGuard, cache: BoundedEnvCache) -> di
                     _export_raw_object(obj, t)
                 except Exception as exc:
                     skipped.append(f"{t}:{obj.path_id}:{exc}")
+                    skipped_records.append([t, cpath, f"{type(exc).__name__}: {exc}"])
             elif target_path_id is not None or explicit_types:
-                skipped.append(
-                    f"{t}:{obj.path_id}:no exporter for type {t} "
+                reason = (
+                    f"no exporter for type {t} "
                     "(enable allow_raw_fallback for raw bytes)"
                 )
+                skipped.append(f"{t}:{obj.path_id}:{reason}")
+                skipped_records.append([t, cpath, reason])
+                skipped_types[t] = skipped_types.get(t, 0) + 1
+            else:
+                skipped_types[t] = skipped_types.get(t, 0) + 1
             continue
 
         ext = hbr_extract._EXT.get(t, "")
@@ -1197,6 +1306,7 @@ def _handle_export(params: dict, guard: PathGuard, cache: BoundedEnvCache) -> di
                 )
             except Exception as exc:
                 skipped.append(f"{t}:{obj.path_id}:{exc}")
+                skipped_records.append([t, cpath, f"{type(exc).__name__}: {exc}"])
             continue
 
         if t == "TextAsset":
@@ -1219,6 +1329,11 @@ def _handle_export(params: dict, guard: PathGuard, cache: BoundedEnvCache) -> di
                 hbr_extract._dedup_identical_sprite(final, t, written)
                 if len(written) != before_len:
                     written_set = set(written)
+                    rem = counts.get("Sprite", 0) - 1
+                    if rem > 0:
+                        counts["Sprite"] = rem
+                    else:
+                        counts.pop("Sprite", None)
             side = tmp.with_name(tmp.name + ".namemap.json")
             if side.exists():
                 fside = final.with_name(final.name + ".namemap.json")
@@ -1231,11 +1346,15 @@ def _handle_export(params: dict, guard: PathGuard, cache: BoundedEnvCache) -> di
                     _export_raw_object(obj, t)
                     continue
                 except Exception as raw_exc:
+                    hbr_extract._prune_empty_dirs(dst.parent, staging_dir)
                     _log(f"export raw fallback failed {t} path_id={obj.path_id}: {raw_exc}")
                     skipped.append(f"{t}:{obj.path_id}:{exc}; raw fallback failed: {raw_exc}")
+                    skipped_records.append([t, cpath, f"{type(exc).__name__}: {exc}"])
                     continue
+            hbr_extract._prune_empty_dirs(dst.parent, staging_dir)
             _log(f"export skipped {t} path_id={obj.path_id}: {exc}")
             skipped.append(f"{t}:{obj.path_id}:{exc}")
+            skipped_records.append([t, cpath, f"{type(exc).__name__}: {exc}"])
 
     if target_path_id is not None and not matched_target_object:
         raise LookupError(
@@ -1253,6 +1372,7 @@ def _handle_export(params: dict, guard: PathGuard, cache: BoundedEnvCache) -> di
                 _record_written(pathlib.Path(map_path))
             except OSError as exc:
                 skipped.append(f"subassets:{cab}:{exc}")
+                skipped_records.append(["(subassets)", cab, f"{type(exc).__name__}: {exc}"])
 
     final_abs: list[str] = []
     final_rel: list[str] = []
@@ -1274,6 +1394,8 @@ def _handle_export(params: dict, guard: PathGuard, cache: BoundedEnvCache) -> di
         "exported_files": final_abs,
         "exported_rel_files": final_rel,
         "skipped_files": skipped,
+        "skipped_records": skipped_records,
+        "skipped_types": skipped_types,
         "counts": counts,
     }
 
@@ -1522,6 +1644,7 @@ def _dispatch(
                     max_bytes=params.get("max_cache_bytes"),
                 )
             try:
+                import hbrip.config  # noqa: F401
                 import UnityPy
 
                 upy_ver = getattr(UnityPy, "__version__", "unknown")

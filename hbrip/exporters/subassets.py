@@ -30,6 +30,10 @@ def write_map(out_root, cab, entries, replace):
     dst = map_path(out_root, cab)
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f"{dst.stem}.part.{os.getpid()}{dst.suffix}")
-    tmp.write_text(json.dumps(entries, ensure_ascii=False, indent=1), encoding="utf-8")
-    replace(str(tmp), str(dst))
+    try:
+        tmp.write_text(json.dumps(entries, ensure_ascii=False, indent=1), encoding="utf-8")
+        replace(str(tmp), str(dst))
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return dst

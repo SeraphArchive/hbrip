@@ -1,7 +1,7 @@
 """Frozen entrypoint for the directory-based UnityPy Worker component (03 §3, §7).
 
-Avoids PyInstaller onefile unpack latency while keeping `hbrip.cli` available
-for delegated legacy batch commands (`--legacy-cli`).
+Runs the persistent stdin/stdout NDJSON UnityPy Worker (or `--self-check` for
+packaging verification). All CLI subcommands run natively in Rust `hbrip`.
 """
 from __future__ import annotations
 
@@ -10,6 +10,16 @@ import sys
 
 _FORBIDDEN_WORKER_MODULES = (
     "hbrip.cli",
+    "hbrip.simple",
+    "hbrip.presets",
+    "hbrip.mediacat",
+    "hbrip.ledger",
+    "hbrip.report",
+    "hbrip.schema",
+    "hbrip.catalog_locations",
+    "hbrip.catalog_dependencies",
+    "hbrip.criware",
+    "hbrip.langpack",
     "hbrip.index_db",
     "hbrip.index_engine",
     "hbrip.catalog",
@@ -24,15 +34,22 @@ _FORBIDDEN_WORKER_MODULES = (
     "hbrip.media_index",
     "hbrip.version_diff",
     "hbrip.usm",
+    "zhconv",
+    "rich",
+    "psutil",
 )
 
 
 def run_worker_self_check() -> int:
-    """Verify bundled UnityPy/native decoders and MasterBin schema without loading legacy CLI modules."""
+    """Verify bundled UnityPy/native decoders and MasterBin schema without loading removed legacy modules."""
     from backends.unitypy import worker as _worker  # noqa: F401
     from hbrip import config, exporters, extract, lua, luadeobf, masterbin, naming, utf  # noqa: F401
     from UnityPy.export import Texture2DConverter  # noqa: F401
     from PIL import Image
+    import astc_encoder  # noqa: F401
+    import brotli  # noqa: F401
+    import etcpak  # noqa: F401
+    import lz4  # noqa: F401
     import texture2ddecoder
 
     assert masterbin._schema()["classes"]
@@ -40,7 +57,7 @@ def run_worker_self_check() -> int:
     assert Image.frombytes("RGBA", (4, 4), pixels).size == (4, 4)
     leaked = sorted(m for m in _FORBIDDEN_WORKER_MODULES if m in sys.modules)
     if leaked:
-        raise RuntimeError(f"Worker self-check unexpectedly imported legacy modules: {leaked}")
+        raise RuntimeError(f"Worker self-check unexpectedly imported forbidden modules: {leaked}")
     print("Worker dependencies and MasterBin schema loaded.")
     return 0
 
@@ -49,9 +66,6 @@ def main() -> int:
     multiprocessing.freeze_support()
     if len(sys.argv) > 1 and sys.argv[1] == "--self-check":
         return run_worker_self_check()
-    if len(sys.argv) > 1 and sys.argv[1] == "--legacy-cli":
-        from hbrip.cli import main as cli_main
-        return cli_main(sys.argv[2:])
     from backends.unitypy.worker import main as worker_main
     return worker_main()
 

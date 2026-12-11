@@ -11,10 +11,13 @@ path = "src/main.rs"
 
 [dependencies]
 hbr-asset-core = { path = "../hbr-asset-core" }
+hbr-asset-index = { path = "../hbr-asset-index" }
 hbr-asset-types = { path = "../hbr-asset-types" }
 hbr-catalog = { path = "../hbr-catalog" }
 hbr-masterdata = { path = "../hbr-masterdata" }
 hbr-media = { path = "../hbr-media" }
+hbr-story-data = { path = "../hbr-story-data" }
 hbr-asset-server = { path = "../hbr-asset-server" }
 hbr-unity-backend = { path = "../hbr-unity-backend" }
+hbr-unity-meta = { path = "../hbr-unity-meta" }
 serde_json = "1"

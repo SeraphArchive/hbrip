@@ -329,6 +329,8 @@ dependencies = [
  "hbr-story-data",
  "hbr-unity-backend",
  "hbr-unity-meta",
+ "md-5",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
@@ -451,12 +453,15 @@ name = "hbrip-cli"
 version = "0.1.0"
 dependencies = [
  "hbr-asset-core",
+ "hbr-asset-index",
  "hbr-asset-server",
  "hbr-asset-types",
  "hbr-catalog",
  "hbr-masterdata",
  "hbr-media",
+ "hbr-story-data",
  "hbr-unity-backend",
+ "hbr-unity-meta",
  "serde_json",
 ]
 
