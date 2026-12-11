@@ -26,15 +26,17 @@ use hbr_asset_types::{
     PROTOCOL_VERSION,
 };
 use hbr_catalog::{
-    discover_cache_roots, discover_installations, read_steam_build_id,
-    read_windows_playerprefs_state, resolve_bundle_sources, select_effective_catalog,
+    discover_cache_roots, discover_installations, load_local_assets_list, read_steam_build_id,
+    read_windows_playerprefs_state, resolve_bundle_sources_with_sound, select_effective_catalog,
     stable_installation_id, Catalog,
 };
 use hbr_masterdata::{
     diff_table_docs, query_table_doc, rows_to_csv, unpack_to_value, MasterQuery, MasterQueryPage,
     MasterSchema, MasterTableDiff,
 };
-use hbr_media::{inspect_media_file, probe_media_components};
+use hbr_media::{
+    decode_awb_subsong_to_wav, find_external_tool, inspect_media_file, probe_media_components,
+};
 use hbr_unity_backend::{UnityWorkerClient, WorkerLaunchConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -108,6 +110,12 @@ pub struct IndexBuildRequest {
     pub limit: Option<usize>,
     #[serde(default)]
     pub sound_dir: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub workers: Option<usize>,
+    #[serde(default)]
+    pub pause_when_game_running: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,6 +214,13 @@ impl AssetCore {
             config.storage.ensure_dirs()?;
         }
         let worker = Arc::new(UnityWorkerClient::new(config.worker_config.clone()));
+        worker.add_allowed_root(config.storage.data_dir.clone());
+        worker.add_allowed_root(config.storage.preview_cache_dir.clone());
+        worker.add_allowed_root(config.storage.fetched_cache_dir.clone());
+        worker.add_allowed_root(config.storage.temp_dir.clone());
+        for root in &config.protected_game_roots {
+            worker.add_allowed_root(root.clone());
+        }
         Ok(Arc::new(Self {
             config: Mutex::new(config),
             worker,
@@ -303,7 +318,7 @@ impl AssetCore {
     /// Open and ingest effective Catalog (L0) directly in Rust (zero Python!).
     pub fn open_catalog(&self, req: &OpenCatalogRequest) -> AssetResult<OpenCatalogResult> {
         let cfg = self.snapshot_config();
-        let game_root = req.game_root.as_deref().map(PathBuf::from);
+        let mut game_root = req.game_root.as_deref().map(PathBuf::from);
         let aa_dir = match (&req.aa_dir, &game_root) {
             (Some(a), _) => Some(PathBuf::from(a)),
             (None, Some(gr)) => Some(
@@ -313,6 +328,29 @@ impl AssetCore {
             ),
             (None, None) => None,
         };
+        // Derive game_root when caller supplied `aa_dir` (`.../HeavenBurnsRed_Data/StreamingAssets/aa`)
+        if game_root.is_none() {
+            if let Some(ap) = &aa_dir {
+                let is_aa = ap
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("aa"))
+                    .unwrap_or(false);
+                let is_sa = ap
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("streamingassets"))
+                    .unwrap_or(false);
+                if is_aa && is_sa {
+                    if let Some(cand) = ap.parent().and_then(Path::parent).and_then(Path::parent) {
+                        if cand.join("HeavenBurnsRed_Data").is_dir() {
+                            game_root = Some(cand.to_path_buf());
+                        }
+                    }
+                }
+            }
+        }
         let explicit_cat = req.explicit_catalog.as_deref().map(PathBuf::from);
 
         let mut state = if req.read_playerprefs {
@@ -354,11 +392,22 @@ impl AssetCore {
 
         let (cat, raw_bytes) = Catalog::read_file(&selection.catalog_path)?;
         let bundles_dir = aa_dir.as_ref().map(|a| a.join("StandaloneWindows64"));
-        let resolution = resolve_bundle_sources(
+        let sound_dir = game_root.as_ref().map(|gr| {
+            gr.join("HeavenBurnsRed_Data")
+                .join("StreamingAssets")
+                .join("Sound")
+        });
+        let local_assets = if let Some(gr) = game_root.as_deref() {
+            Some(load_local_assets_list(Some(gr), None, None))
+        } else {
+            None
+        };
+        let resolution = resolve_bundle_sources_with_sound(
             &cat,
             bundles_dir.as_deref(),
             &roots,
-            None,
+            local_assets.as_ref(),
+            sound_dir.as_deref(),
             &selection.channel,
         );
 
@@ -374,6 +423,9 @@ impl AssetCore {
         }
         for u in &roots.unity_cache_dirs {
             self.register_protected_root(u.clone());
+        }
+        for psd in &roots.persistent_sound_dirs {
+            self.register_protected_root(psd.clone());
         }
         self.worker
             .add_allowed_root(cfg.storage.data_dir.clone());
@@ -435,7 +487,50 @@ impl AssetCore {
         } else {
             Some(req.bundle_files.as_slice())
         };
-        db.scan_l1_pending(req.version_id, only, req.limit, cancel)
+        let mode = req.mode.as_deref().unwrap_or("balanced");
+        let n_workers = plan_l1_workers(mode, req.workers);
+        let pause_for_game = req.pause_when_game_running || mode.eq_ignore_ascii_case("background");
+        let pause_fn = || pause_for_game && is_game_process_running();
+
+        if self.worker.is_configured() {
+            let mut fb = |bundle_path: &Path| -> AssetResult<hbr_unity_meta::BundleScanOutput> {
+                if let Some(parent) = bundle_path.parent() {
+                    self.worker.add_allowed_root(parent.to_path_buf());
+                }
+                let val = self.worker.call(
+                    "scan_bundle",
+                    serde_json::json!({ "path": bundle_path.to_string_lossy() }),
+                    None,
+                    None,
+                )?;
+                let scan_val = val
+                    .get("scan")
+                    .cloned()
+                    .ok_or_else(|| AssetError::protocol_mismatch("worker scan_bundle missing 'scan'"))?;
+                serde_json::from_value(scan_val).map_err(|e| {
+                    AssetError::protocol_mismatch(format!("invalid worker scan_bundle payload: {e}"))
+                })
+            };
+            db.scan_l1_pending_with_options(
+                req.version_id,
+                only,
+                req.limit,
+                n_workers,
+                cancel,
+                Some(&pause_fn),
+                Some(&mut fb),
+            )
+        } else {
+            db.scan_l1_pending_with_options(
+                req.version_id,
+                only,
+                req.limit,
+                n_workers,
+                cancel,
+                Some(&pause_fn),
+                None,
+            )
+        }
     }
 
     pub fn versions_list(&self) -> AssetResult<Vec<ContentVersion>> {
@@ -494,30 +589,20 @@ impl AssetCore {
         let cfg = self.snapshot_config();
 
         // Sound/ CRIWARE media preview (pure Rust metadata, no Python!)
-        if let Some(mp) = &req.asset.media_path {
+        // Applies both to explicit `media_path` refs and catalog keys backed by `StreamingAssets/Sound/`.
+        {
             let db = self.open_db_ro()?;
-            let meta = db.resolve_metadata(&req.asset)?;
-            let lp = meta
-                .local_path
-                .as_deref()
-                .ok_or_else(|| AssetError::not_found(format!("media file missing on disk: {mp}")))?;
-            let info = inspect_media_file(Path::new(lp), false)?;
-            let mut m = BTreeMap::new();
-            m.insert("magic".to_string(), Value::String(info.magic.clone()));
-            m.insert("size".to_string(), Value::from(info.size));
-            return Ok(PreviewResult {
-                asset: req.asset.clone(),
-                kind: "media".to_string(),
-                mime_type: "application/json".to_string(),
-                file_path: Some(lp.to_string()),
-                text_preview: None,
-                json_preview: serde_json::to_value(&info).ok(),
-                width: None,
-                height: None,
-                has_alpha: None,
-                from_cache: false,
-                metadata: m,
-            });
+            if req.asset.media_path.is_some() {
+                let meta = db.resolve_metadata(&req.asset)?;
+                return self.build_media_preview(&req.asset, &meta);
+            }
+            if req.asset.key.is_some() {
+                if let Ok(meta) = db.resolve_metadata(&req.asset) {
+                    if meta.bundle_file.is_none() {
+                        return self.build_media_preview(&req.asset, &meta);
+                    }
+                }
+            }
         }
 
         // Resolve full dependency closure & check availability gate
@@ -659,6 +744,49 @@ impl AssetCore {
         Ok(result)
     }
 
+    fn build_media_preview(&self, asset: &AssetRef, meta: &AssetMetadata) -> AssetResult<PreviewResult> {
+        let lp = meta
+            .local_path
+            .as_deref()
+            .ok_or_else(|| AssetError::not_found("media file missing on disk"))?;
+        let mut info = inspect_media_file(Path::new(lp), false)?;
+        if info.paired_awb.is_none() {
+            if let Some(linked) = meta.details.get("linked_awb_path").and_then(Value::as_str) {
+                info.paired_awb = Some(linked.to_string());
+            }
+        }
+        let mut m = meta.details.clone();
+        m.insert("magic".to_string(), Value::String(info.magic.clone()));
+        m.insert("size".to_string(), Value::from(info.size));
+        Ok(PreviewResult {
+            asset: asset.clone(),
+            kind: "media".to_string(),
+            mime_type: "application/json".to_string(),
+            file_path: Some(lp.to_string()),
+            text_preview: None,
+            json_preview: serde_json::to_value(&info).ok(),
+            width: None,
+            height: None,
+            has_alpha: None,
+            from_cache: false,
+            metadata: m,
+        })
+    }
+
+    fn media_search_roots(&self) -> Vec<PathBuf> {
+        let cfg = self.snapshot_config();
+        let mut search_roots = vec![cfg.storage.components_dir];
+        if let Ok(cwd) = std::env::current_dir() {
+            search_roots.push(cwd);
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(p) = exe.parent() {
+                search_roots.push(p.to_path_buf());
+            }
+        }
+        search_roots
+    }
+
     /// Export one or more assets with strict closure completeness check, staging
     /// directory atomic commit, path traversal defense, and conflict handling (03 §4).
     pub fn export_sync(
@@ -676,29 +804,64 @@ impl AssetCore {
         let out_dir = PathBuf::from(&req.output_dir);
         self.reject_game_dir_write(&out_dir)?;
 
-        // Phase 1: Resolve ALL closures upfront — if ANY bundle is remote_only/load_failed/missing,
-        // abort with `unavailable` + full missing list and DO NOT produce partial output!
-        let mut closures = Vec::new();
+        // Phase 1: Resolve ALL closures & media targets upfront — if ANY item is
+        // remote_only/load_failed/missing, abort with `unavailable` + full missing list
+        // and DO NOT produce partial output!
+        enum ExportPlanItem {
+            Bundle(AssetRef, hbr_asset_index::ResolvedClosure),
+            Media(AssetRef, AssetMetadata),
+        }
+
+        let mut plan: Vec<ExportPlanItem> = Vec::new();
         let mut all_missing: Vec<MissingDependency> = Vec::new();
         let mut seen_missing: BTreeSet<String> = BTreeSet::new();
 
         {
             let db = self.open_db_ro()?;
             for asset in &req.assets {
-                let cl = db.resolve_dependency_closure(asset)?;
-                for m in &cl.missing {
-                    if seen_missing.insert(m.bundle_file.clone()) {
-                        all_missing.push(m.clone());
+                let meta = db.resolve_metadata(asset)?;
+                if meta.bundle_file.is_none() {
+                    let ok = meta.availability.is_locally_readable()
+                        && meta
+                            .local_path
+                            .as_deref()
+                            .map(|p| Path::new(p).is_file())
+                            .unwrap_or(false);
+                    if !ok {
+                        let label = asset
+                            .media_path
+                            .clone()
+                            .or_else(|| asset.key.clone())
+                            .unwrap_or_else(|| "<media>".to_string());
+                        if seen_missing.insert(label.clone()) {
+                            all_missing.push(MissingDependency {
+                                bundle_file: label,
+                                bundle_name: None,
+                                content_hash: None,
+                                availability: Availability::Missing,
+                                bundle_size: meta.bundle_size,
+                                crc: 0,
+                                fetchable_via_cdn: false,
+                            });
+                        }
                     }
+                    plan.push(ExportPlanItem::Media(asset.clone(), meta));
+                } else {
+                    let cl = db.resolve_dependency_closure(asset)?;
+                    for m in &cl.missing {
+                        if seen_missing.insert(m.bundle_file.clone()) {
+                            all_missing.push(m.clone());
+                        }
+                    }
+                    plan.push(ExportPlanItem::Bundle(asset.clone(), cl));
                 }
-                closures.push((asset.clone(), cl));
             }
         }
 
         if !all_missing.is_empty() {
             return Err(AssetError::unavailable(
                 format!(
-                    "export aborted: {} bundle(s) in dependency closure are unavailable (no partial export performed)",
+                    "export aborted: {} item(s) in dependency closure are unavailable (no partial export performed)",
                     all_missing.len()
                 ),
                 all_missing,
@@ -720,64 +883,246 @@ impl AssetCore {
         let mut bundles_processed = 0usize;
 
         let stage_res: AssetResult<()> = (|| {
-            for (asset, cl) in &closures {
-                let target_path = cl
-                    .target_local_path
-                    .as_ref()
-                    .ok_or_else(|| AssetError::internal("missing target_local_path after closure check"))?;
+            for item in &plan {
+                match item {
+                    ExportPlanItem::Media(asset, meta) => {
+                        let lp = meta
+                            .local_path
+                            .as_deref()
+                            .ok_or_else(|| AssetError::internal("missing media local_path"))?;
+                        let src_path = Path::new(lp);
+                        let magic = meta.asset_type.as_deref().unwrap_or("UNKNOWN");
+                        let default_ext = match magic {
+                            "@UTF" => "acb",
+                            "AFS2" => "awb",
+                            "CRID" => "usm",
+                            _ => "bin",
+                        };
 
-                if req.raw_only {
-                    let fname = Path::new(&cl.target_bundle_file)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("bundle.bin");
-                    let dst = safe_join_under(&staging_dir, fname)?;
-                    fs::copy(target_path, &dst)?;
-                    staged_rel_files.push(fname.to_string());
-                    bundles_processed += 1;
-                    continue;
-                }
+                        let base_rel = meta
+                            .details
+                            .get("catalog_address")
+                            .and_then(Value::as_str)
+                            .or(asset.key.as_deref())
+                            .map(|s| {
+                                let norm = s.replace('\\', "/").trim_start_matches('/').to_string();
+                                if !req.raw_only && norm.ends_with(".bytes") {
+                                    norm.trim_end_matches(".bytes").to_string()
+                                } else {
+                                    norm
+                                }
+                            })
+                            .unwrap_or_else(|| {
+                                let stem = meta
+                                    .details
+                                    .get("bank_name")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| {
+                                        src_path.file_name().and_then(|s| s.to_str())
+                                    })
+                                    .unwrap_or("media");
+                                let low = stem.to_ascii_lowercase();
+                                if low.ends_with(".acb")
+                                    || low.ends_with(".awb")
+                                    || low.ends_with(".usm")
+                                {
+                                    stem.to_string()
+                                } else {
+                                    format!("{stem}.{default_ext}")
+                                }
+                            });
 
-                for p in &cl.all_local_paths {
-                    if let Some(parent) = p.parent() {
-                        self.worker.add_allowed_root(parent.to_path_buf());
-                    }
-                }
-                let dep_paths: Vec<String> = cl
-                    .all_local_paths
-                    .iter()
-                    .filter(|p| *p != target_path)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect();
+                        if !req.raw_only {
+                            if let Some(audio_fmt) = req.audio_format.as_deref() {
+                                if magic == "@UTF" || magic == "AFS2" {
+                                    let search_roots = self.media_search_roots();
+                                    let vg = find_external_tool(
+                                        "vgmstream-cli",
+                                        None,
+                                        &search_roots,
+                                        Some("vgmstream"),
+                                    )
+                                    .ok_or_else(|| {
+                                        AssetError::component_missing(
+                                            "vgmstream-cli",
+                                            "vgmstream-cli is required to transcode CRIWARE ACB/AWB audio; install vgmstream-cli or omit --audio-format to export raw CRI streams",
+                                        )
+                                    })?;
 
-                let resp = self.worker.call(
-                    "export",
-                    serde_json::json!({
-                        "target_bundle": target_path.to_string_lossy(),
-                        "dep_bundles": dep_paths,
-                        "staging_dir": staging_dir.to_string_lossy(),
-                        "types": req.types,
-                        "path_glob": asset.key,
-                        "mesh_format": req.mesh_format.as_deref().unwrap_or("glb"),
-                        "raw_only": false,
-                        "dep_fingerprint": cl.dep_fingerprint,
-                    }),
-                    task_id,
-                    cancel,
-                )?;
+                                    let decode_src = if magic == "@UTF" {
+                                        meta.details
+                                            .get("linked_awb_path")
+                                            .and_then(Value::as_str)
+                                            .map(PathBuf::from)
+                                            .filter(|p| p.is_file())
+                                            .unwrap_or_else(|| src_path.to_path_buf())
+                                    } else {
+                                        src_path.to_path_buf()
+                                    };
 
-                if let Some(arr) = resp.get("exported_files").and_then(Value::as_array) {
-                    for f in arr {
-                        if let Some(s) = f.as_str() {
-                            let p = Path::new(s);
-                            if let Ok(rel) = p.strip_prefix(&staging_dir) {
-                                staged_rel_files
-                                    .push(rel.to_string_lossy().replace('\\', "/"));
+                                    let work_dir = cfg
+                                        .storage
+                                        .temp_dir
+                                        .join(format!("vgm-{}-{}", std::process::id(), bundles_processed));
+                                    let _ = fs::remove_dir_all(&work_dir);
+                                    let stem_rel = base_rel
+                                        .rsplit_once('.')
+                                        .map(|(a, _)| a)
+                                        .unwrap_or(&base_rel);
+                                    let fmt_low = audio_fmt.to_ascii_lowercase();
+                                    let wav_rel = format!("{stem_rel}.wav");
+                                    let wav_dst = safe_join_under(&staging_dir, &wav_rel)?;
+                                    let dec_res = decode_awb_subsong_to_wav(
+                                        &vg,
+                                        &decode_src,
+                                        1,
+                                        &wav_dst,
+                                        None,
+                                        &work_dir,
+                                    );
+                                    let _ = fs::remove_dir_all(&work_dir);
+                                    dec_res?;
+
+                                    if fmt_low == "wav" {
+                                        staged_rel_files.push(wav_rel);
+                                    } else {
+                                        let ff = find_external_tool(
+                                            "ffmpeg",
+                                            None,
+                                            &search_roots,
+                                            Some("ffmpeg"),
+                                        )
+                                        .ok_or_else(|| {
+                                            AssetError::component_missing(
+                                                "ffmpeg",
+                                                format!("ffmpeg is required to encode '{fmt_low}'; install ffmpeg or use --audio-format wav"),
+                                            )
+                                        })?;
+                                        let ext = match fmt_low.as_str() {
+                                            "vorbis" | "ogg" => "ogg",
+                                            "opus" => "opus",
+                                            "flac" => "flac",
+                                            other => other,
+                                        };
+                                        let enc_rel = format!("{stem_rel}.{ext}");
+                                        let enc_dst = safe_join_under(&staging_dir, &enc_rel)?;
+                                        let status = std::process::Command::new(&ff)
+                                            .args([
+                                                "-y",
+                                                "-loglevel",
+                                                "error",
+                                                "-i",
+                                                &wav_dst.to_string_lossy(),
+                                                &enc_dst.to_string_lossy(),
+                                            ])
+                                            .status()?;
+                                        let _ = fs::remove_file(&wav_dst);
+                                        if !status.success() || !enc_dst.is_file() {
+                                            return Err(AssetError::unsupported(format!(
+                                                "ffmpeg failed encoding '{enc_rel}'"
+                                            )));
+                                        }
+                                        staged_rel_files.push(enc_rel);
+                                    }
+                                    bundles_processed += 1;
+                                    continue;
+                                }
                             }
                         }
+
+                        // Raw CRI stream export (.acb + paired .awb, .awb, or .usm)
+                        let dst = safe_join_under(&staging_dir, &base_rel)?;
+                        if let Some(par) = dst.parent() {
+                            fs::create_dir_all(par)?;
+                        }
+                        fs::copy(src_path, &dst)?;
+                        staged_rel_files.push(base_rel.clone());
+
+                        if magic == "@UTF" {
+                            if let Some(linked_awb) = meta
+                                .details
+                                .get("linked_awb_path")
+                                .and_then(Value::as_str)
+                            {
+                                let awb_p = Path::new(linked_awb);
+                                if awb_p.is_file() {
+                                    let awb_rel = if let Some(stripped) = base_rel.strip_suffix(".acb") {
+                                        format!("{stripped}.awb")
+                                    } else {
+                                        format!("{base_rel}.awb")
+                                    };
+                                    let awb_dst = safe_join_under(&staging_dir, &awb_rel)?;
+                                    if let Some(par) = awb_dst.parent() {
+                                        fs::create_dir_all(par)?;
+                                    }
+                                    fs::copy(awb_p, &awb_dst)?;
+                                    staged_rel_files.push(awb_rel);
+                                }
+                            }
+                        }
+                        bundles_processed += 1;
+                    }
+                    ExportPlanItem::Bundle(asset, cl) => {
+                        let target_path = cl
+                            .target_local_path
+                            .as_ref()
+                            .ok_or_else(|| AssetError::internal("missing target_local_path after closure check"))?;
+
+                        if req.raw_only {
+                            let fname = Path::new(&cl.target_bundle_file)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("bundle.bin");
+                            let dst = safe_join_under(&staging_dir, fname)?;
+                            fs::copy(target_path, &dst)?;
+                            staged_rel_files.push(fname.to_string());
+                            bundles_processed += 1;
+                            continue;
+                        }
+
+                        for p in &cl.all_local_paths {
+                            if let Some(parent) = p.parent() {
+                                self.worker.add_allowed_root(parent.to_path_buf());
+                            }
+                        }
+                        let dep_paths: Vec<String> = cl
+                            .all_local_paths
+                            .iter()
+                            .filter(|p| *p != target_path)
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect();
+
+                        let resp = self.worker.call(
+                            "export",
+                            serde_json::json!({
+                                "target_bundle": target_path.to_string_lossy(),
+                                "dep_bundles": dep_paths,
+                                "staging_dir": staging_dir.to_string_lossy(),
+                                "types": req.types,
+                                "path_glob": asset.key,
+                                "mesh_format": req.mesh_format.as_deref().unwrap_or("glb"),
+                                "raw_only": false,
+                                "dep_fingerprint": cl.dep_fingerprint,
+                            }),
+                            task_id,
+                            cancel,
+                        )?;
+
+                        if let Some(arr) = resp.get("exported_files").and_then(Value::as_array) {
+                            for f in arr {
+                                if let Some(s) = f.as_str() {
+                                    let p = Path::new(s);
+                                    if let Ok(rel) = p.strip_prefix(&staging_dir) {
+                                        staged_rel_files
+                                            .push(rel.to_string_lossy().replace('\\', "/"));
+                                    }
+                                }
+                            }
+                        }
+                        bundles_processed += 1;
                     }
                 }
-                bundles_processed += 1;
             }
             Ok(())
         })();
@@ -1302,4 +1647,89 @@ fn find_non_conflicting_path(dst: &Path) -> PathBuf {
         }
     }
     dst.to_path_buf()
+}
+
+/// Plan bounded L1 worker concurrency for Background / Balanced / Performance modes (02 §7).
+pub fn plan_l1_workers(mode: &str, explicit_override: Option<usize>) -> usize {
+    if let Some(w) = explicit_override {
+        return w.clamp(1, 16);
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    if mode.eq_ignore_ascii_case("background") {
+        1
+    } else if mode.eq_ignore_ascii_case("performance") {
+        cpus.clamp(1, 12)
+    } else {
+        (cpus / 2).clamp(1, 4)
+    }
+}
+
+/// Detect whether `HeavenBurnsRed.exe` is currently running so background L1
+/// prescans pause automatically at batch boundaries (02 §7).
+pub fn is_game_process_running() -> bool {
+    if let Ok(v) = std::env::var("HBRIP_ASSUME_GAME_RUNNING") {
+        let t = v.trim();
+        if t == "1" || t.eq_ignore_ascii_case("true") {
+            return true;
+        }
+        if t == "0" || t.eq_ignore_ascii_case("false") {
+            return false;
+        }
+    }
+    is_game_process_running_os()
+}
+
+#[cfg(windows)]
+fn is_game_process_running_os() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return false;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = false;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                if exe.eq_ignore_ascii_case("HeavenBurnsRed.exe") {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        found
+    }
+}
+
+#[cfg(not(windows))]
+fn is_game_process_running_os() -> bool {
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let comm = entry.path().join("comm");
+            if let Ok(name) = fs::read_to_string(comm) {
+                if name.trim().eq_ignore_ascii_case("HeavenBurnsRed.exe") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }

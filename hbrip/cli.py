@@ -657,8 +657,26 @@ def _add_source_args(parser):
                         help="skip decrypting resources.assets local_assets_list.json")
 
 
+def run_self_check() -> int:
+    """Verify MasterBin schema and native texture/localization dependencies."""
+    from . import masterbin
+    from PIL import Image
+    from UnityPy.export import Texture2DConverter  # noqa: F401
+    import texture2ddecoder
+    import zhconv
+
+    assert masterbin._schema()["classes"]
+    pixels = texture2ddecoder.decode_bc1(bytes(8), 4, 4)
+    assert Image.frombytes("RGBA", (4, 4), pixels).size == (4, 4)
+    assert zhconv.convert("後", "zh-cn") == "后"
+    print("Frozen dependencies and MasterBin schema loaded.")
+    return 0
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv == ["--self-check"]:
+        return run_self_check()
     subs = {"index", "extract", "audio", "media", "catalog", "gamedata", "translation",
             "make-langpack", "masterbin-schema", "browse", "diff"}
     from . import simple

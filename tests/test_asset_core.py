@@ -424,3 +424,209 @@ def test_legacy_cli_delegation_preserves_help_and_exit_code(tmp_path):
     )
     assert res.returncode == 0
     assert "hbrip scripts" in res.stdout
+
+
+def test_worker_dynamic_allow_roots_and_scan_bundle_serialization(tmp_path):
+    root_a = tmp_path / "root_a"
+    root_b = tmp_path / "root_b"
+    root_a.mkdir()
+    root_b.mkdir()
+    b_file = root_b / "later.bundle"
+    b_file.write_bytes(b"not-a-valid-bundle")
+
+    proc = subprocess.Popen(
+        [sys.executable, str(WORKER_SCRIPT)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdin and proc.stdout
+    try:
+        def rpc(obj: dict) -> dict:
+            proc.stdin.write(json.dumps(obj) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            assert line
+            return json.loads(line)
+
+        r_hello = rpc({
+            "protocol": "1.0",
+            "id": "1",
+            "method": "hello",
+            "params": {"allowed_roots": [str(root_a)]},
+        })
+        assert r_hello["ok"] is True
+        assert "allow_roots" in r_hello["result"]["capabilities"]
+
+        # Initially root_b is rejected
+        r_denied = rpc({
+            "protocol": "1.0",
+            "id": "2",
+            "method": "scan_bundle",
+            "params": {"path": str(b_file)},
+        })
+        assert r_denied["ok"] is False
+        assert "outside allowed" in r_denied["error"]["message"]
+
+        # Dynamically add root_b without restarting the worker
+        r_allow = rpc({
+            "protocol": "1.0",
+            "id": "3",
+            "method": "allow_roots",
+            "params": {"allowed_roots": [str(root_b)]},
+        })
+        assert r_allow["ok"] is True
+        assert r_allow["result"]["allowed_roots_count"] == 2
+
+        # Now scan_bundle reaches UnityPy and returns a JSON-serializable response (no TypeError!)
+        r_scan = rpc({
+            "protocol": "1.0",
+            "id": "4",
+            "method": "scan_bundle",
+            "params": {"path": str(b_file)},
+        })
+        assert r_scan["ok"] is True
+        assert isinstance(r_scan["result"]["scan"]["serialized_files"], list)
+
+        rpc({"protocol": "1.0", "id": "5", "method": "shutdown", "params": {}})
+    finally:
+        proc.wait(timeout=10)
+
+
+def test_python_rust_sqlite_interop_idempotent_l0_and_sound_export(tmp_path):
+    from hbrip.catalog import Catalog
+    from hbrip.index_db import AssetIndexDB, stable_installation_id
+    from hbrip.local_assets import sound_file_hash_name
+    from hbrip.media_index import index_sound_directories
+    from hbrip.sources import AssetState, resolve_bundle_sources, select_effective_catalog
+    from hbrip.version_diff import load_catalog_snapshot
+    from tests.test_asset_index_engine import _build_catalog_v
+
+    exe = _require_rust_cli()
+    data_dir = tmp_path / "data"
+    db_path = data_dir / "asset_index.sqlite"
+
+    game_root = tmp_path / "HeavenBurnsRed"
+    aa = game_root / "HeavenBurnsRed_Data" / "StreamingAssets" / "aa"
+    sw = aa / "StandaloneWindows64"
+    sound = game_root / "HeavenBurnsRed_Data" / "StreamingAssets" / "Sound"
+    sw.mkdir(parents=True)
+    sound.mkdir(parents=True)
+
+    (sw / "a_v1.bundle").write_bytes(b"UnityFS\x00not_real")
+    (sound / sound_file_hash_name("Sound/SV0055.acb")).write_bytes(b"@UTF" + b"\x00" * 60)
+
+    raw_cat = _build_catalog_v(
+        [("a_v1.bundle", "bn_a", "11" * 16, 100), ("snd.bundle", "bn_snd", "22" * 16, 200)],
+        [("Assets/A.bytes", ["a_v1.bundle"]), ("Sound/SV0055.acb", ["snd.bundle"])],
+        bhash="bh1",
+    )
+    (aa / "catalog.bin").write_bytes(raw_cat)
+    asset_hash = "abcd1234" * 5
+    (aa / "settings.json").write_text(
+        json.dumps({
+            "m_CatalogLocations": [
+                {"m_InternalId": f"https://assets/6.13.5/StandaloneWindows64/catalog_{asset_hash}.hash"}
+            ]
+        }),
+        encoding="utf-8",
+    )
+
+    # 1. Initialize DB and ingest L0 + Sound in Python
+    py_inst_id = stable_installation_id(game_root)
+    with AssetIndexDB(db_path) as db:
+        sel = select_effective_catalog(aa, asset_state=AssetState(local_asset_hash=asset_hash))
+        cat = Catalog.read_bytes(raw_cat)
+        res = resolve_bundle_sources(cat, bundles_dir=sw, game_root=game_root, load_local_list=False)
+        s1 = db.ingest_l0(cat, sel, res, installation_id=py_inst_id, raw_catalog_bytes=raw_cat)
+        assert s1["version_id"] == 1
+        index_sound_directories(db, [("install", sound)], installation_id=py_inst_id, version_id=1)
+
+    # 2. Re-open same DB via Rust `hbrip catalog` -> must be idempotent (version_id stays 1)
+    #    and produce the exact same installation_id as Python!
+    res_cat = subprocess.run(
+        [
+            str(exe),
+            "--data-dir",
+            str(data_dir),
+            "--json",
+            "catalog",
+            "--game",
+            str(game_root),
+            "--asset-hash",
+            asset_hash,
+            "--no-auto-cache",
+            "--index-media",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_cat.returncode == 0, res_cat.stderr + res_cat.stdout
+    cdoc = json.loads(res_cat.stdout)
+    assert cdoc["installation_id"] == py_inst_id
+    assert cdoc["l0"]["version_id"] == 1
+    assert cdoc["l0"]["existing_version"] is True
+    assert cdoc["l0"]["addresses_count"] == 2
+
+    # 3. Snapshot remains readable in Python after Rust open
+    with AssetIndexDB(db_path, read_only=True) as db:
+        assert load_catalog_snapshot(db, 1) == raw_cat
+
+    # 4. Rust `--self-check` passes without error
+    res_sc = subprocess.run(
+        [str(exe), "--json", "--self-check"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_sc.returncode == 0, res_sc.stderr + res_sc.stdout
+    assert json.loads(res_sc.stdout)["ok"] is True
+
+    # 5. Rust `export --key Sound/SV0055.acb` exports the Sound/-backed CRI stream cleanly
+    export_dir = tmp_path / "exported_sound"
+    res_exp = subprocess.run(
+        [
+            str(exe),
+            "--data-dir",
+            str(data_dir),
+            "--json",
+            "export",
+            "--key",
+            "Sound/SV0055.acb",
+            "--out",
+            str(export_dir),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_exp.returncode == 0, res_exp.stderr + res_exp.stdout
+    edoc = json.loads(res_exp.stdout)
+    assert len(edoc["exported_files"]) == 1
+    assert (export_dir / "Sound" / "SV0055.acb").is_file()
+
+    # 6. Background L1 scan pauses automatically when game is detected running
+    env_game = os.environ.copy()
+    env_game["HBRIP_ASSUME_GAME_RUNNING"] = "1"
+    res_bg = subprocess.run(
+        [
+            str(exe),
+            "--data-dir",
+            str(data_dir),
+            "--json",
+            "index",
+            "build",
+            "--mode",
+            "background",
+        ],
+        capture_output=True,
+        text=True,
+        env=env_game,
+        timeout=15,
+    )
+    assert res_bg.returncode == 0, res_bg.stderr + res_bg.stdout
+    bg_doc = json.loads(res_bg.stdout)
+    assert bg_doc["paused"] is True
+    assert bg_doc["scanned"] == 0

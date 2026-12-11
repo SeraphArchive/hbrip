@@ -316,6 +316,23 @@ impl Catalog {
         }
         (addrs, deps)
     }
+
+    /// Map `owner_bundle_file -> Vec<address_key>` for routing discrepancy checks against `Sound/`.
+    pub fn bundle_to_addresses(&self) -> HashMap<String, Vec<String>> {
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        for (key, loc_offs) in &self.key_entries {
+            let Some(skey) = key.as_str() else { continue };
+            for lo in loc_offs {
+                let Some(loc) = self.locations.get(lo) else {
+                    continue;
+                };
+                if let Some(owner) = self.owner_bundle(loc) {
+                    out.entry(owner).or_default().push(skey.to_string());
+                }
+            }
+        }
+        out
+    }
 }
 
 pub fn internal_id_basename(internal_id: &str) -> &str {

@@ -1,10 +1,14 @@
 //! Decrypt `local_assets_list.json` (`EncryptedJsonDataProvider.Decrypt`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::Path;
 
 use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use base64::Engine;
 use hbr_asset_types::{AssetError, AssetResult};
+use hbr_unity_meta::extract_text_asset_from_serialized_file;
+use md5::Md5;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -47,6 +51,8 @@ pub struct LocalAssetsListResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub plain_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -56,6 +62,162 @@ impl LocalAssetsListResult {
     pub fn contains(&self, bundle_filename: &str) -> bool {
         self.files.contains(bundle_filename)
     }
+}
+
+/// Disagreement between `LocalAssetsManager.Contains` and `StandaloneWindows64` files on disk (02 §10.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingDiscrepancy {
+    pub bundle_file: String,
+    pub kind: String, // "listed_local_not_on_disk" | "on_disk_not_listed"
+    pub has_sound_file: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sound_address: Option<String>,
+}
+
+/// Compute the 32-char uppercase MD5 filename used in `StreamingAssets/Sound/`.
+pub fn sound_file_hash_name(address: &str) -> String {
+    let digest = Md5::digest(address.as_bytes());
+    let mut s = String::with_capacity(32);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02X}");
+    }
+    s
+}
+
+/// Load and decrypt `local_assets_list.json` directly in pure Rust from an installation's
+/// `HeavenBurnsRed_Data/resources.assets` (or an explicit `resources.assets` / raw ciphertext file).
+pub fn load_local_assets_list(
+    game_root: Option<&Path>,
+    resources_assets: Option<&Path>,
+    raw_file: Option<&Path>,
+) -> LocalAssetsListResult {
+    if let Some(rf) = raw_file {
+        let src_str = rf.to_string_lossy().into_owned();
+        let raw = match fs::read(rf) {
+            Ok(b) => b,
+            Err(e) => {
+                return LocalAssetsListResult {
+                    available: false,
+                    source_path: Some(src_str),
+                    error: Some(format!("local_assets_list file read failed: {e}")),
+                    ..Default::default()
+                };
+            }
+        };
+        return finish_decrypt_local_list(&raw, src_str);
+    }
+
+    let src_buf = match (resources_assets, game_root) {
+        (Some(ra), _) => ra.to_path_buf(),
+        (None, Some(gr)) => gr.join("HeavenBurnsRed_Data").join("resources.assets"),
+        (None, None) => {
+            return LocalAssetsListResult {
+                available: false,
+                error: Some("no game_root, resources_assets, or raw_file supplied".to_string()),
+                ..Default::default()
+            };
+        }
+    };
+    let src_str = src_buf.to_string_lossy().into_owned();
+    if !src_buf.is_file() {
+        return LocalAssetsListResult {
+            available: false,
+            source_path: Some(src_str),
+            error: Some("resources.assets not found".to_string()),
+            ..Default::default()
+        };
+    }
+
+    match extract_text_asset_from_serialized_file(
+        &src_buf,
+        &["local_assets_list", "local_assets_list.json"],
+    ) {
+        Ok(Some(raw)) => finish_decrypt_local_list(&raw, src_str),
+        Ok(None) => LocalAssetsListResult {
+            available: false,
+            source_path: Some(src_str),
+            error: Some("TextAsset 'local_assets_list' not found in resources.assets".to_string()),
+            ..Default::default()
+        },
+        Err(e) => LocalAssetsListResult {
+            available: false,
+            source_path: Some(src_str),
+            error: Some(format!("resources.assets read error: {e}")),
+            ..Default::default()
+        },
+    }
+}
+
+fn finish_decrypt_local_list(raw: &[u8], source_path: String) -> LocalAssetsListResult {
+    let raw_sha = format!("{:x}", Sha256::digest(raw));
+    match decrypt_local_assets_bytes(raw) {
+        Ok((files, plain_sha)) => LocalAssetsListResult {
+            available: true,
+            files,
+            source_path: Some(source_path),
+            raw_sha256: Some(raw_sha),
+            plain_sha256: Some(plain_sha),
+            error: None,
+        },
+        Err(e) => LocalAssetsListResult {
+            available: false,
+            files: BTreeSet::new(),
+            source_path: Some(source_path),
+            raw_sha256: Some(raw_sha),
+            plain_sha256: None,
+            error: Some(e.to_string()),
+        },
+    }
+}
+
+/// Compare `LocalAssetsManager.Contains` against `StandaloneWindows64` files on disk,
+/// matching `StreamingAssets/Sound/<MD5(address).upper()>` for raw CRI Sound/Movie files.
+pub fn diff_routing_vs_disk(
+    catalog_remote_bundles: &[String],
+    on_disk_installed: &HashSet<String>,
+    local_assets: &LocalAssetsListResult,
+    bundle_addresses: &HashMap<String, Vec<String>>,
+    sound_filenames: &HashSet<String>,
+) -> Vec<RoutingDiscrepancy> {
+    if !local_assets.available {
+        return Vec::new();
+    }
+    let unique: BTreeSet<&String> = catalog_remote_bundles.iter().collect();
+    let mut out = Vec::new();
+    for bfile in unique {
+        let listed = local_assets.contains(bfile);
+        let present = on_disk_installed.contains(bfile);
+        if listed && !present {
+            let mut has_sound = false;
+            let mut matched_addr = None;
+            if !sound_filenames.is_empty() {
+                if let Some(addrs) = bundle_addresses.get(bfile) {
+                    for addr in addrs {
+                        if sound_filenames.contains(&sound_file_hash_name(addr)) {
+                            has_sound = true;
+                            matched_addr = Some(addr.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+            out.push(RoutingDiscrepancy {
+                bundle_file: bfile.clone(),
+                kind: "listed_local_not_on_disk".to_string(),
+                has_sound_file: has_sound,
+                sound_address: matched_addr,
+            });
+        } else if present && !listed {
+            out.push(RoutingDiscrepancy {
+                bundle_file: bfile.clone(),
+                kind: "on_disk_not_listed".to_string(),
+                has_sound_file: false,
+                sound_address: None,
+            });
+        }
+    }
+    out
 }
 
 #[derive(Deserialize)]

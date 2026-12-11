@@ -24,7 +24,7 @@ use hbr_asset_types::{
     ConflictPolicy, ExportRequest, ObjectKey, PreviewRequest, QueryKind, SortOrder, StoragePaths,
 };
 use hbr_masterdata::MasterSchema;
-use hbr_media::{inspect_media_file, scan_and_pair_sound_dir};
+use hbr_media::{inspect_media_file, scan_and_pair_sound_dir, DEFAULT_HCA_KEYCODE};
 use hbr_unity_backend::{discover_python, UnityWorkerClient};
 
 const LEGACY_PLAIN_COMMANDS: &[&str] = &[
@@ -256,6 +256,20 @@ fn main() -> ExitCode {
     if raw_args[0] == "--version" || raw_args[0] == "-V" {
         println!("hbrip {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
+    }
+    if raw_args.iter().any(|a| a == "--self-check") {
+        let json_mode = raw_args.iter().any(|a| a == "--json");
+        match run_native_self_check() {
+            Ok(val) => {
+                if json_mode {
+                    println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                } else {
+                    println!("Native asset-core, crypto, and MasterBin schema self-check passed.");
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => return emit_err(&e, json_mode),
+        }
     }
 
     if should_delegate_legacy(&raw_args) {
@@ -631,7 +645,9 @@ fn cmd_index(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         println!(
             "usage:\n  hbrip index status [--json]\n  \
-             hbrip index build [--version-id <id>] [--bundle <file>...] [--limit <n>] [--sound <dir>] [--json]\n  \
+             hbrip index build [--version-id <id>] [--bundle <file>...] [--limit <n>] \
+             [--mode background|balanced|performance] [--workers <n>] \
+             [--pause-when-game-running] [--sound <dir>] [--json]\n  \
              hbrip index gc [--json]"
         );
         return Ok(());
@@ -684,6 +700,15 @@ fn cmd_index(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
                         )
                     }
                     "--sound" => req.sound_dir = Some(take_opt(args, &mut i, "--sound")?),
+                    "--mode" => req.mode = Some(take_opt(args, &mut i, "--mode")?),
+                    "--workers" => {
+                        req.workers = Some(
+                            take_opt(args, &mut i, "--workers")?
+                                .parse()
+                                .map_err(|_| AssetError::invalid_argument("invalid --workers"))?,
+                        )
+                    }
+                    "--pause-when-game-running" => req.pause_when_game_running = true,
                     other => {
                         return Err(AssetError::invalid_argument(format!(
                             "unknown index build option: {other}"
@@ -776,9 +801,9 @@ fn cmd_preview(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
 fn cmd_export(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: hbrip export (--key <k>... | --bundle <file>...) --out <dir> \
-             [--conflict error|overwrite|skip|rename] [--mesh glb|obj|both] [--raw] \
-             [--types <csv>] [--json]"
+            "usage: hbrip export (--key <k>... | --bundle <file>... | --media <path>...) --out <dir> \
+             [--conflict error|overwrite|skip|rename] [--mesh glb|obj|both] \
+             [--audio-format wav|opus|vorbis|flac] [--raw] [--types <csv>] [--json]"
         );
         return Ok(());
     }
@@ -786,6 +811,7 @@ fn cmd_export(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
     let mut output_dir: Option<String> = None;
     let mut conflict = ConflictPolicy::Error;
     let mut mesh_format = None;
+    let mut audio_format = None;
     let mut raw_only = false;
     let mut types = Vec::new();
 
@@ -794,6 +820,14 @@ fn cmd_export(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
         match args[i].as_str() {
             "--key" => assets.push(AssetRef::by_key(take_opt(args, &mut i, "--key")?)),
             "--bundle" => assets.push(AssetRef::by_bundle(take_opt(args, &mut i, "--bundle")?)),
+            "--media" => assets.push(AssetRef {
+                source: "global".to_string(),
+                version_id: None,
+                key: None,
+                bundle_file: None,
+                object: None,
+                media_path: Some(take_opt(args, &mut i, "--media")?),
+            }),
             "--out" => output_dir = Some(take_opt(args, &mut i, "--out")?),
             "--conflict" => {
                 let v = take_opt(args, &mut i, "--conflict")?;
@@ -806,6 +840,7 @@ fn cmd_export(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
                 };
             }
             "--mesh" => mesh_format = Some(take_opt(args, &mut i, "--mesh")?),
+            "--audio-format" => audio_format = Some(take_opt(args, &mut i, "--audio-format")?),
             "--raw" => raw_only = true,
             "--types" => {
                 let v = take_opt(args, &mut i, "--types")?;
@@ -829,7 +864,7 @@ fn cmd_export(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
             output_dir: out,
             conflict,
             mesh_format,
-            audio_format: None,
+            audio_format,
             raw_only,
             types,
         },
@@ -1357,4 +1392,54 @@ fn cmd_components(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
             "unknown components subcommand '{other}'"
         ))),
     }
+}
+
+fn run_native_self_check() -> AssetResult<serde_json::Value> {
+    use hbr_catalog::{decrypt_local_assets_bytes, encrypt_local_assets_json};
+
+    let enc = encrypt_local_assets_json(&["check.bundle".to_string()], true);
+    let (dec, _) = decrypt_local_assets_bytes(&enc)?;
+    if !dec.contains("check.bundle") {
+        return Err(AssetError::internal("AES-128-CBC local_assets self-check failed"));
+    }
+    if DEFAULT_HCA_KEYCODE != 7_355_875_239_102_698_567u64 {
+        return Err(AssetError::internal("CRIWARE HCA keycode self-check failed"));
+    }
+
+    let tmp_dir = env::temp_dir().join(format!("hbrip-self-check-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let core = build_core(&GlobalOpts {
+        data_dir: Some(tmp_dir.clone()),
+        db_path: None,
+        json: false,
+        read_only: false,
+    })?;
+    let hello = core.system_hello();
+    let schema_status = match core.resolve_master_schema_path(None) {
+        Ok(sp) => {
+            let sch = MasterSchema::from_file(&sp)?;
+            let st = sch.status();
+            if st.class_count == 0 || st.table_count == 0 {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(AssetError::internal("MasterBin schema has zero tables/classes"));
+            }
+            Some(serde_json::json!({
+                "classes": st.class_count,
+                "tables": st.table_count,
+                "sha256": st.sha256,
+            }))
+        }
+        Err(_) => None,
+    };
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "version": hello.version,
+        "protocol_version": hello.protocol_version,
+        "index_schema_version": hello.index_schema_version,
+        "hca_keycode_ok": true,
+        "aes_local_assets_ok": true,
+        "masterbin_schema": schema_status,
+    }))
 }

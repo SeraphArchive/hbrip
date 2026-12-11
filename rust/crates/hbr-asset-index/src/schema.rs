@@ -167,24 +167,72 @@ CREATE TABLE IF NOT EXISTS media_file (
 CREATE TABLE IF NOT EXISTS catalog_snapshot (
     version_id INTEGER PRIMARY KEY REFERENCES version(id) ON DELETE CASCADE,
     catalog_digest TEXT NOT NULL,
-    raw_size INTEGER NOT NULL,
-    compressed_bytes BLOB NOT NULL,
+    compression TEXT NOT NULL DEFAULT 'zlib',
+    raw_size INTEGER,
+    raw_blob BLOB NOT NULL,
     created_at TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_version_lookup ON version(source, catalog_digest, catalog_source);
+CREATE INDEX IF NOT EXISTS idx_version_asset_hash ON version(asset_hash);
+CREATE INDEX IF NOT EXISTS idx_bundle_status ON bundle(status, parser_revision);
 CREATE INDEX IF NOT EXISTS idx_version_bundle_file ON version_bundle(version_id, bundle_file);
 CREATE INDEX IF NOT EXISTS idx_version_bundle_avail ON version_bundle(version_id, availability);
-CREATE INDEX IF NOT EXISTS idx_asset_address_vkey ON asset_address(version_id, key);
-CREATE INDEX IF NOT EXISTS idx_asset_address_vowner ON asset_address(version_id, owner_bundle_id);
-CREATE INDEX IF NOT EXISTS idx_asset_address_vtype ON asset_address(version_id, type_id);
+CREATE INDEX IF NOT EXISTS idx_local_file_bundle ON local_file(bundle_id);
+CREATE INDEX IF NOT EXISTS idx_local_file_abs ON local_file(abs_path);
+CREATE INDEX IF NOT EXISTS idx_serialized_file_name ON serialized_file(internal_name);
+CREATE INDEX IF NOT EXISTS idx_serialized_file_bundle ON serialized_file(bundle_id);
+CREATE INDEX IF NOT EXISTS idx_asset_address_ver_key ON asset_address(version_id, key, id);
+CREATE INDEX IF NOT EXISTS idx_asset_address_ver_iid ON asset_address(version_id, internal_id);
+CREATE INDEX IF NOT EXISTS idx_asset_address_ver_owner ON asset_address(version_id, owner_bundle_id);
+CREATE INDEX IF NOT EXISTS idx_asset_address_ver_type ON asset_address(version_id, type_id, id);
 CREATE INDEX IF NOT EXISTS idx_object_class_file ON object(class_id, file_id);
 CREATE INDEX IF NOT EXISTS idx_container_path ON container_mapping(container_path);
-CREATE INDEX IF NOT EXISTS idx_container_file ON container_mapping(file_id);
+CREATE INDEX IF NOT EXISTS idx_container_file_target ON container_mapping(file_id, target_file_ref, target_path_id);
+CREATE INDEX IF NOT EXISTS idx_dependency_owner ON dependency(version_id, owner_bundle_id);
 CREATE INDEX IF NOT EXISTS idx_ext_cab ON external_ref(cab);
-CREATE INDEX IF NOT EXISTS idx_local_file_bundle ON local_file(bundle_id);
-CREATE INDEX IF NOT EXISTS idx_media_bank ON media_file(bank_name);
-CREATE INDEX IF NOT EXISTS idx_derived_access ON derived_cache(last_access);
+CREATE INDEX IF NOT EXISTS idx_media_bank ON media_file(installation_id, bank_name);
+CREATE INDEX IF NOT EXISTS idx_media_md5 ON media_file(installation_id, content_md5);
+CREATE INDEX IF NOT EXISTS idx_derived_kind_access ON derived_cache(kind, last_access);
 "#;
+
+pub const STANDARD_UNITY_CLASSES: &[(i32, &str)] = &[
+    (1, "GameObject"),
+    (2, "Component"),
+    (4, "Transform"),
+    (20, "Camera"),
+    (21, "Material"),
+    (23, "MeshRenderer"),
+    (28, "Texture2D"),
+    (33, "MeshFilter"),
+    (43, "Mesh"),
+    (48, "Shader"),
+    (49, "TextAsset"),
+    (74, "AnimationClip"),
+    (82, "AudioSource"),
+    (83, "AudioClip"),
+    (90, "Avatar"),
+    (91, "AnimatorController"),
+    (95, "Animator"),
+    (108, "Light"),
+    (114, "MonoBehaviour"),
+    (115, "MonoScript"),
+    (128, "Font"),
+    (137, "SkinnedMeshRenderer"),
+    (142, "AssetBundle"),
+    (150, "PreloadData"),
+    (198, "ParticleSystem"),
+    (199, "ParticleSystemRenderer"),
+    (212, "SpriteRenderer"),
+    (213, "Sprite"),
+    (222, "CanvasRenderer"),
+    (223, "Canvas"),
+    (224, "RectTransform"),
+    (225, "CanvasGroup"),
+    (328, "VideoPlayer"),
+    (329, "VideoClip"),
+    (687078895, "SpriteAtlas"),
+];
 
 pub fn class_id_to_name(class_id: i32) -> &'static str {
     match class_id {

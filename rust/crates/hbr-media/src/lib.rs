@@ -12,7 +12,8 @@ use hbr_asset_types::{AssetError, AssetResult, ComponentStatus};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_HCA_KEYCODE: u64 = 0x0013_347B_3A6B_7E2D;
+/// Validated Heaven Burns Red CRIWARE HCA keycode (matching `hbrip/config.py` `HCA_KEYCODE`).
+pub const DEFAULT_HCA_KEYCODE: u64 = 7_355_875_239_102_698_567;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -585,5 +586,6 @@ mod tests {
         assert_eq!(classify_magic(b"AFS2xxxx"), CriKind::Awb);
         assert_eq!(classify_magic(b"CRIDxxxx"), CriKind::Usm);
         assert_eq!(classify_magic(b"PNG\0"), CriKind::Unknown);
+        assert_eq!(DEFAULT_HCA_KEYCODE, 7_355_875_239_102_698_567u64);
     }
 }

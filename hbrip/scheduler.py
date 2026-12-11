@@ -93,6 +93,25 @@ def current_rss_bytes(include_children: bool = True) -> int:
         return 0
 
 
+def is_game_running() -> bool:
+    """Return True if ``HeavenBurnsRed.exe`` is currently running (02 §7)."""
+    override = os.environ.get("HBRIP_ASSUME_GAME_RUNNING")
+    if override is not None:
+        t = override.strip().lower()
+        if t in ("1", "true", "yes"):
+            return True
+        if t in ("0", "false", "no"):
+            return False
+    try:
+        for proc in psutil.process_iter(["name"]):
+            name = (proc.info.get("name") or "").lower()
+            if name == "heavenburnsred.exe":
+                return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
 def plan_max_bundles(free_bytes=None, override=None, floor=128, ceiling=4096):
     """Cap for the dependency-closure size, scaled to free RAM and clamped to
     ``[floor, ceiling]``."""

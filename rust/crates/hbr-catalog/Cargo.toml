@@ -10,6 +10,8 @@ aes = "0.8"
 base64 = "0.22"
 cbc = "0.1"
 hbr-asset-types = { path = "../hbr-asset-types" }
+hbr-unity-meta = { path = "../hbr-unity-meta" }
+md-5 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

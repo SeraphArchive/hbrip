@@ -76,6 +76,7 @@ struct RunningWorker {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     hello: WorkerHelloInfo,
+    synced_roots_count: usize,
 }
 
 /// Thread-safe, lazily started, auto-restarting persistent UnityPy worker client.
@@ -281,6 +282,7 @@ impl UnityWorkerClient {
                 unitypy_version: None,
                 capabilities: Vec::new(),
             },
+            synced_roots_count: 0,
         };
 
         let roots: Vec<String> = cfg
@@ -308,6 +310,7 @@ impl UnityWorkerClient {
             )));
         }
         rw.hello = hello;
+        rw.synced_roots_count = cfg.allowed_roots.len();
         Ok(rw)
     }
 
@@ -401,6 +404,31 @@ impl UnityWorkerClient {
                 *guard = Some(Self::spawn_worker(&cfg)?);
             }
             let rw = guard.as_mut().unwrap();
+            if rw.synced_roots_count < cfg.allowed_roots.len() {
+                let new_roots: Vec<String> = cfg.allowed_roots[rw.synced_roots_count..]
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                let sync_id = format!("roots-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+                match Self::send_raw(
+                    rw,
+                    &sync_id,
+                    None,
+                    "allow_roots",
+                    serde_json::json!({ "allowed_roots": new_roots }),
+                ) {
+                    Ok(_) => {
+                        rw.synced_roots_count = cfg.allowed_roots.len();
+                    }
+                    Err(e) if e.code == AssetErrorCode::IoError && attempt == 0 => {
+                        let _ = rw.child.kill();
+                        let _ = rw.child.wait();
+                        *guard = None;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
             let req_id = format!("req-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
             let started = Instant::now();
             let res = Self::send_raw(rw, &req_id, task_id, method, params.clone());

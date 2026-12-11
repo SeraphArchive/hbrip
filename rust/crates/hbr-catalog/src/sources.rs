@@ -1,7 +1,7 @@
 //! L0 effective Catalog selection and bundle source availability resolution
 //! mirroring `hbrip/sources.py` and 02 §3.1.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::discovery::find_asset_bundle_cache;
-use crate::local_assets::LocalAssetsListResult;
+use crate::local_assets::{diff_routing_vs_disk, LocalAssetsListResult, RoutingDiscrepancy};
 use crate::parser::Catalog;
 
 pub const ZERO_HASH_HEX: &str = "00000000000000000000000000000000";
@@ -60,6 +60,10 @@ pub struct BundleSourceRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BundleResolutionReport {
     pub bundles: BTreeMap<String, BundleSourceRecord>,
+    #[serde(default)]
+    pub local_assets: LocalAssetsListResult,
+    #[serde(default)]
+    pub discrepancies: Vec<RoutingDiscrepancy>,
     pub routing_mode: String,
     pub counts_by_availability: BTreeMap<String, usize>,
 }
@@ -432,13 +436,28 @@ pub fn resolve_bundle_sources(
     local_assets: Option<&LocalAssetsListResult>,
     channel: &str,
 ) -> BundleResolutionReport {
+    resolve_bundle_sources_with_sound(cat, bundles_dir, cache_roots, local_assets, None, channel)
+}
+
+/// Resolve physical location, availability, and `local_assets_list.json` vs disk discrepancies
+/// (annotated with `StreamingAssets/Sound/<MD5(address).upper()>` matches per 02 §10.3).
+pub fn resolve_bundle_sources_with_sound(
+    cat: &Catalog,
+    bundles_dir: Option<&Path>,
+    cache_roots: &CacheRoots,
+    local_assets: Option<&LocalAssetsListResult>,
+    sound_dir: Option<&Path>,
+    channel: &str,
+) -> BundleResolutionReport {
     let installed_files = index_flat_dir(bundles_dir);
     let unity_cache = index_unity_cache(&cache_roots.unity_cache_dirs);
     let fetched_files = index_flat_dir(cache_roots.fetched_cache_dir.as_deref());
 
     let mut bundles = BTreeMap::new();
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    let has_local_list = local_assets.map(|l| l.available).unwrap_or(false);
+    let mut remote_bundle_files: Vec<String> = Vec::new();
+    let effective_local = local_assets.cloned().unwrap_or_default();
+    let has_local_list = effective_local.available;
 
     for (bfile, entry) in cat.bundles() {
         let abro = entry.abro.as_ref();
@@ -448,8 +467,11 @@ pub fn resolve_bundle_sources(
         let csize = abro.map(|a| a.bundle_size).unwrap_or(0);
         let logical_name = bname.clone().unwrap_or_else(|| bfile.clone());
         let is_remote = is_remote_internal_id(entry.internal_id.as_deref());
+        if is_remote {
+            remote_bundle_files.push(bfile.clone());
+        }
         let listed_local = if has_local_list {
-            Some(local_assets.unwrap().contains(&bfile))
+            Some(effective_local.contains(&bfile))
         } else {
             None
         };
@@ -473,14 +495,17 @@ pub fn resolve_bundle_sources(
             file_size = *sz;
             mtime_ns = *mt;
         } else if let (Some(bn), Some(h)) = (&bname, &chash) {
-            let key = (bn.clone(), h.to_ascii_lowercase());
-            if let Some((p, sz, mt)) = unity_cache.get(&key) {
-                availability = Availability::Cached;
-                source_kind = Some("cache".to_string());
-                local_path = Some(p.clone());
-                relative_path = Some(format!("{bn}/{}/__data", h.to_ascii_lowercase()));
-                file_size = *sz;
-                mtime_ns = *mt;
+            let hlow = h.to_ascii_lowercase();
+            if hlow != ZERO_HASH_HEX {
+                let key = (bn.clone(), hlow.clone());
+                if let Some((p, sz, mt)) = unity_cache.get(&key) {
+                    availability = Availability::Cached;
+                    source_kind = Some("cache".to_string());
+                    local_path = Some(p.clone());
+                    relative_path = Some(format!("{bn}/{hlow}/__data"));
+                    file_size = *sz;
+                    mtime_ns = *mt;
+                }
             }
         }
 
@@ -490,9 +515,11 @@ pub fn resolve_bundle_sources(
             if hit.is_none() {
                 if let Some(h) = &chash {
                     let hlow = h.to_ascii_lowercase();
-                    hit = fetched_files
-                        .get(&format!("{hlow}.bundle"))
-                        .or_else(|| fetched_files.get(&hlow));
+                    if hlow != ZERO_HASH_HEX {
+                        hit = fetched_files
+                            .get(&format!("{hlow}.bundle"))
+                            .or_else(|| fetched_files.get(&hlow));
+                    }
                 }
             }
             if let Some((p, sz, mt)) = hit {
@@ -538,8 +565,43 @@ pub fn resolve_bundle_sources(
         );
     }
 
+    let discrepancies = if has_local_list {
+        let on_disk_set: HashSet<String> = installed_files.keys().cloned().collect();
+        let sound_names: HashSet<String> = match sound_dir {
+            Some(sd) if sd.is_dir() => fs::read_dir(sd)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.path().is_file())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect(),
+            _ => HashSet::new(),
+        };
+        let need_addr_map = !sound_names.is_empty()
+            && remote_bundle_files
+                .iter()
+                .any(|bf| effective_local.contains(bf) && !on_disk_set.contains(bf));
+        let bundle_addrs = if need_addr_map {
+            cat.bundle_to_addresses()
+        } else {
+            HashMap::new()
+        };
+        diff_routing_vs_disk(
+            &remote_bundle_files,
+            &on_disk_set,
+            &effective_local,
+            &bundle_addrs,
+            &sound_names,
+        )
+    } else {
+        Vec::new()
+    };
+
     BundleResolutionReport {
         bundles,
+        local_assets: effective_local,
+        discrepancies,
         routing_mode: if has_local_list {
             "local_assets_list".to_string()
         } else {

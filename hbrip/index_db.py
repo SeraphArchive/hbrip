@@ -249,7 +249,8 @@ CREATE TABLE IF NOT EXISTS media_file (
 CREATE TABLE IF NOT EXISTS catalog_snapshot (
     version_id INTEGER PRIMARY KEY REFERENCES version(id) ON DELETE CASCADE,
     catalog_digest TEXT NOT NULL,
-    compression TEXT NOT NULL,
+    compression TEXT NOT NULL DEFAULT 'zlib',
+    raw_size INTEGER,
     raw_blob BLOB NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -303,9 +304,22 @@ def utc_now_iso() -> str:
     return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat()
 
 
+def normalize_installation_path(path: str | pathlib.Path) -> str:
+    """Normalize a filesystem path string identically across Python and Rust."""
+    s = str(pathlib.Path(path).resolve()).replace("\\", "/")
+    low = s.lower()
+    if low.startswith("//?/unc/"):
+        s = "//" + s[8:]
+    elif low.startswith("//?/"):
+        s = s[4:]
+    if len(s) > 1 and not (len(s) == 3 and s[1:3] == ":/"):
+        s = s.rstrip("/")
+    return s.lower()
+
+
 def stable_installation_id(path: str | pathlib.Path) -> str:
     """Derive a deterministic installation token from a normalized path string."""
-    norm = str(pathlib.Path(path).resolve()).replace("\\", "/").lower()
+    norm = normalize_installation_path(path)
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
 
 
@@ -382,6 +396,7 @@ class AssetIndexDB:
     def _init_schema(self) -> None:
         with self.con:
             self.con.executescript(SCHEMA_SQL)
+            self._migrate_catalog_snapshot_columns()
             self.con.executescript(INDEX_SQL)
             self.con.execute(
                 "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)",
@@ -404,6 +419,34 @@ class AssetIndexDB:
                 "INSERT OR IGNORE INTO type_dict(name, class_id) VALUES(?, ?)",
                 [(name, cid) for cid, name in STANDARD_UNITY_CLASS_NAMES.items()],
             )
+
+    def _migrate_catalog_snapshot_columns(self) -> None:
+        cols = {
+            r["name"]
+            for r in self.con.execute("PRAGMA table_info(catalog_snapshot)").fetchall()
+        }
+        if not cols:
+            return
+        if "compressed_bytes" in cols and "raw_blob" not in cols:
+            self.con.executescript(
+                """
+                ALTER TABLE catalog_snapshot RENAME TO catalog_snapshot_legacy;
+                CREATE TABLE catalog_snapshot (
+                    version_id INTEGER PRIMARY KEY REFERENCES version(id) ON DELETE CASCADE,
+                    catalog_digest TEXT NOT NULL,
+                    compression TEXT NOT NULL DEFAULT 'zlib',
+                    raw_size INTEGER,
+                    raw_blob BLOB NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO catalog_snapshot(version_id, catalog_digest, compression, raw_size, raw_blob, created_at)
+                SELECT version_id, catalog_digest, 'zlib', raw_size, compressed_bytes, created_at
+                FROM catalog_snapshot_legacy;
+                DROP TABLE catalog_snapshot_legacy;
+                """
+            )
+        elif "raw_size" not in cols:
+            self.con.execute("ALTER TABLE catalog_snapshot ADD COLUMN raw_size INTEGER")
 
     def recover_interrupted_indexing(self) -> int:
         """Reset bundles left in ``indexing`` state back to ``pending`` after a crash."""
@@ -690,10 +733,10 @@ class AssetIndexDB:
                         self.con.execute(
                             """
                             INSERT OR REPLACE INTO catalog_snapshot(
-                                version_id, catalog_digest, compression, raw_blob, created_at
-                            ) VALUES(?,?,?,?,?)
+                                version_id, catalog_digest, compression, raw_size, raw_blob, created_at
+                            ) VALUES(?,?,?,?,?,?)
                             """,
-                            (version_id, selection.catalog_digest, "zlib", compressed, now),
+                            (version_id, selection.catalog_digest, "zlib", len(raw_bytes), compressed, now),
                         )
 
         return {

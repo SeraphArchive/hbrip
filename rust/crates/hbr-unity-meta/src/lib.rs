@@ -6,13 +6,15 @@ pub mod unityfs;
 
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 use crate::serialized_file::{parse_serialized_file_entry, SerializedFileMeta};
 use crate::unityfs::UnityFsArchive;
 
-#[derive(Debug, Clone, Serialize)]
+pub use crate::serialized_file::extract_text_asset_from_serialized_file;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BundleScanOutput {
     pub path: String,
     pub unityfs_version: u32,

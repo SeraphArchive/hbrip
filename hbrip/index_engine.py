@@ -36,12 +36,14 @@ from .index_db import (
 )
 from .scheduler import (
     IndexProgress,
+    MODE_BACKGROUND,
     MODE_BALANCED,
     PRIORITY_BACKGROUND_PRESCAN,
     PRIORITY_EXPLICIT_TASK,
     PRIORITY_USER_BROWSE,
     RUST_META_PER_WORKER,
     current_rss_bytes,
+    is_game_running,
     plan_workers,
     resolve_budget,
 )
@@ -286,6 +288,7 @@ def scan_l1_bundles(
     priority: int = PRIORITY_EXPLICIT_TASK,
     cancel_event: threading.Event | None = None,
     pause_event: threading.Event | None = None,
+    pause_when_game_running: bool | None = None,
     on_progress: Callable[[IndexProgress], None] | None = None,
     rust_bin: str | pathlib.Path | None = None,
 ) -> IndexProgress:
@@ -299,6 +302,21 @@ def scan_l1_bundles(
     * ``"unitypy"``: always use UnityPy workers.
     """
     t0 = time.perf_counter()
+    auto_pause_game = (
+        (mode == MODE_BACKGROUND or priority >= PRIORITY_BACKGROUND_PRESCAN)
+        if pause_when_game_running is None
+        else bool(pause_when_game_running)
+    )
+
+    def _should_stop() -> bool:
+        if cancel_event is not None and cancel_event.is_set():
+            return True
+        if pause_event is not None and pause_event.is_set():
+            return True
+        if auto_pause_game and is_game_running():
+            return True
+        return False
+
     vid = version_id if version_id is not None else db.latest_version_id()
     todo = db.pending_local_bundles(
         version_id=vid,
@@ -384,7 +402,7 @@ def scan_l1_bundles(
                 # Batch in chunks so pause/cancel take effect promptly at batch boundaries
                 chunk_size = max(16, rust_client.workers * 8)
                 for off in range(0, len(tasks), chunk_size):
-                    if (cancel_event and cancel_event.is_set()) or (pause_event and pause_event.is_set()):
+                    if _should_stop():
                         break
                     chunk = tasks[off:off + chunk_size]
                     stamps = {bid: _file_stamp(pathlib.Path(ap)) for bid, ap, _ in chunk}
@@ -421,7 +439,7 @@ def scan_l1_bundles(
         tasks = [(int(r["bundle_id"]), r["abs_path"], int(r["local_file_id"])) for r in todo]
         if n_workers <= 1 or len(tasks) <= 1:
             for t in tasks:
-                if (cancel_event and cancel_event.is_set()) or (pause_event and pause_event.is_set()):
+                if _should_stop():
                     break
                 db.mark_bundle_indexing(t[0])
                 bid, lf_id, ap, scan, ec, em, nb = _scan_worker_unitypy(t)
@@ -436,7 +454,7 @@ def scan_l1_bundles(
                 def _refill() -> None:
                     nonlocal exhausted
                     while not exhausted and len(inflight) < max_inflight:
-                        if (cancel_event and cancel_event.is_set()) or (pause_event and pause_event.is_set()):
+                        if _should_stop():
                             exhausted = True
                             break
                         try:

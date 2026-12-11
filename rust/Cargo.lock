@@ -333,6 +333,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "ureq",
+ "windows-sys 0.59.0",
  "zip",
 ]
 
@@ -377,6 +378,8 @@ dependencies = [
  "base64",
  "cbc",
  "hbr-asset-types",
+ "hbr-unity-meta",
+ "md-5",
  "serde",
  "serde_json",
  "sha2",
@@ -448,6 +451,7 @@ dependencies = [
  "hbr-asset-core",
  "hbr-asset-server",
  "hbr-asset-types",
+ "hbr-catalog",
  "hbr-masterdata",
  "hbr-media",
  "hbr-unity-backend",

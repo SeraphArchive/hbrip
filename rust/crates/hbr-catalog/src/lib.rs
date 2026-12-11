@@ -9,10 +9,12 @@ pub mod sources;
 
 pub use discovery::{
     discover_installations, find_asset_bundle_cache, find_game_from_start,
-    read_steam_build_id, read_windows_playerprefs_state, stable_installation_id,
+    normalize_installation_path, read_steam_build_id, read_windows_playerprefs_state,
+    stable_installation_id,
 };
 pub use local_assets::{
-    decrypt_local_assets_bytes, encrypt_local_assets_json, LocalAssetsListResult,
+    decrypt_local_assets_bytes, diff_routing_vs_disk, encrypt_local_assets_json,
+    load_local_assets_list, sound_file_hash_name, LocalAssetsListResult, RoutingDiscrepancy,
 };
 pub use parser::{
     internal_id_basename, AbroInfo, Catalog, CatalogBundleEntry, CatalogKey, CatalogLocation,
@@ -20,6 +22,6 @@ pub use parser::{
 };
 pub use sources::{
     compute_bundle_identity, discover_cache_roots, read_settings_catalog_info,
-    resolve_bundle_sources, select_effective_catalog, BundleResolutionReport, BundleSourceRecord,
-    CacheRoots, EffectiveCatalogSelection,
+    resolve_bundle_sources, resolve_bundle_sources_with_sound, select_effective_catalog,
+    BundleResolutionReport, BundleSourceRecord, CacheRoots, EffectiveCatalogSelection,
 };

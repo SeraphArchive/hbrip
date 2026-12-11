@@ -82,10 +82,23 @@ class PathGuard:
             if not r:
                 continue
             try:
-                resolved.append(pathlib.Path(r).resolve())
+                p = pathlib.Path(r).resolve()
+                if p not in resolved:
+                    resolved.append(p)
             except OSError:
                 continue
         self._roots = resolved
+
+    def add_roots(self, roots: list[str]) -> None:
+        for r in roots:
+            if not r:
+                continue
+            try:
+                p = pathlib.Path(r).resolve()
+                if p not in self._roots:
+                    self._roots.append(p)
+            except OSError:
+                continue
 
     def check(self, path_str: str) -> pathlib.Path:
         p = pathlib.Path(path_str).resolve()
@@ -547,7 +560,50 @@ def _handle_scan_bundle(params: dict, guard: PathGuard) -> dict:
 
     bundle_path = guard.check(params["path"])
     res = scan_bundle_unitypy(bundle_path)
-    return {"scan": res}
+    serialized_files = []
+    for sf in res.serialized_files:
+        serialized_files.append({
+            "internal_name": sf.internal_name,
+            "format_version": int(sf.format_version or 0),
+            "unity_version": sf.unity_version or "",
+            "target_platform": int(sf.target_platform or 0),
+            "objects": [
+                {
+                    "path_id": str(pid),
+                    "class_id": int(cid),
+                    "byte_offset": max(0, int(off)),
+                    "byte_size": max(0, int(sz)),
+                }
+                for pid, cid, off, sz in sf.objects
+            ],
+            "external_refs": [
+                {
+                    "ref_index": int(ridx),
+                    "cab": cab,
+                    "path": p,
+                    "guid": guid,
+                }
+                for ridx, cab, p, guid in sf.external_refs
+            ],
+            "containers": [
+                {
+                    "container_path": cpath,
+                    "target_file_ref": int(fref),
+                    "target_path_id": str(pid),
+                }
+                for cpath, fref, pid in sf.containers
+            ],
+        })
+    return {
+        "scan": {
+            "path": str(bundle_path),
+            "unityfs_version": 0,
+            "flags": 0,
+            "serialized_files": serialized_files,
+            "backend": res.backend,
+            "parser_revision": res.parser_revision,
+        }
+    }
 
 
 def main() -> int:
@@ -607,10 +663,15 @@ def main() -> int:
                                 "export",
                                 "extract_text_bytes",
                                 "scan_bundle",
+                                "allow_roots",
                             ],
                         },
                     )
                 )
+            elif method == "allow_roots":
+                if "allowed_roots" in params and isinstance(params["allowed_roots"], list):
+                    guard.add_roots([str(r) for r in params["allowed_roots"]])
+                _write_response(_ok(req_id, task_id, {"allowed_roots_count": len(guard._roots)}))
             elif method == "ping":
                 _write_response(_ok(req_id, task_id, {"pong": True}))
             elif method == "clear_cache":

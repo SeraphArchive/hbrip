@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 hbr-asset-core = { path = "../hbr-asset-core" }
 hbr-asset-types = { path = "../hbr-asset-types" }
+hbr-catalog = { path = "../hbr-catalog" }
 hbr-masterdata = { path = "../hbr-masterdata" }
 hbr-media = { path = "../hbr-media" }
 hbr-asset-server = { path = "../hbr-asset-server" }

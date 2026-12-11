@@ -12,14 +12,42 @@ use crate::sources::read_settings_catalog_info;
 
 const MAX_PARENTS: usize = 5;
 
+/// Normalize an installation path string identically to Python `index_db.normalize_installation_path`.
+pub fn normalize_installation_path(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    let mut s = resolved.to_string_lossy().replace('\\', "/");
+    let low_prefix = s.to_ascii_lowercase();
+    if low_prefix.starts_with("//?/unc/") {
+        s = format!("//{}", &s[8..]);
+    } else if low_prefix.starts_with("//?/") {
+        s = s[4..].to_string();
+    }
+    let bytes = s.as_bytes();
+    let is_drive_root = bytes.len() == 3 && bytes[1] == b':' && bytes[2] == b'/';
+    if s.len() > 1 && !is_drive_root {
+        while s.len() > 1 && s.ends_with('/') {
+            let b = s.as_bytes();
+            if b.len() == 3 && b[1] == b':' && b[2] == b'/' {
+                break;
+            }
+            s.pop();
+        }
+    }
+    s.to_lowercase()
+}
+
 /// Stable deterministic installation ID matching Python `index_db.stable_installation_id`.
 pub fn stable_installation_id(path: &Path) -> String {
-    let norm = fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .to_lowercase();
+    let norm = normalize_installation_path(path);
     let mut h = Sha256::new();
-    h.update(b"hbrip:install:v1\0");
     h.update(norm.as_bytes());
     let hex = format!("{:x}", h.finalize());
     hex[..16].to_string()
@@ -390,5 +418,38 @@ pub fn read_windows_playerprefs_state(channel: &str) -> AssetState {
     AssetState {
         channel: channel.to_string(),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_installation_id_normalizes_verbatim_and_separators() {
+        let dir = std::env::temp_dir().join(format!("hbr_inst_id_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let id_base = stable_installation_id(&dir);
+
+        let with_slash = PathBuf::from(format!("{}/", dir.to_string_lossy()));
+        assert_eq!(stable_installation_id(&with_slash), id_base);
+
+        // Simulate Windows verbatim prefix on non-existent synthetic path
+        let drive = ['h', ':'].iter().collect::<String>();
+        let p_plain = PathBuf::from(format!("{drive}/SteamLibrary/common/HeavenBurnsRed"));
+        let sep = std::char::from_u32(92).unwrap().to_string();
+        let p_verbatim = PathBuf::from(
+            ["", "", "?", &drive, "steamlibrary", "COMMON", "HeavenBurnsRed", ""].join(&sep),
+        );
+        assert_eq!(
+            normalize_installation_path(&p_plain),
+            normalize_installation_path(&p_verbatim)
+        );
+        assert_eq!(
+            stable_installation_id(&p_plain),
+            stable_installation_id(&p_verbatim)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
