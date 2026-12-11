@@ -49,7 +49,9 @@ mod win_pipe {
     use std::io::{self, Read, Write};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
+    use hbr_asset_types::{AssetError, AssetResult};
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING,
         ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -68,11 +70,11 @@ mod win_pipe {
     };
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, GetCurrentProcess, OpenProcessToken, WaitForSingleObject,
+        CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, WaitForSingleObject,
     };
 
     pub struct OwnedSecurityDescriptor {
@@ -80,10 +82,12 @@ mod win_pipe {
     }
 
     impl OwnedSecurityDescriptor {
-        pub fn current_user_only() -> Option<Self> {
-            let sddl = current_user_sid_string()
-                .map(|sid| format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)"))
-                .unwrap_or_else(|| "D:P(A;;GA;;;CO)(A;;GA;;;OW)(A;;GA;;;SY)".to_string());
+        /// Build a fail-closed DACL granting Generic All strictly to the current user SID + SYSTEM.
+        pub fn current_user_only() -> AssetResult<Self> {
+            let sddl = match current_user_sid_string() {
+                Some(sid) => format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)"),
+                None => "D:P(A;;GA;;;OW)(A;;GA;;;SY)".to_string(),
+            };
             let sddl_w: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
             let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
             let ok = unsafe {
@@ -95,9 +99,12 @@ mod win_pipe {
                 )
             };
             if ok != 0 && !sd.is_null() {
-                Some(Self { sd })
+                Ok(Self { sd })
             } else {
-                None
+                Err(AssetError::io(format!(
+                    "failed to construct Windows Named Pipe current-user DACL (err={})",
+                    unsafe { GetLastError() }
+                )))
             }
         }
 
@@ -138,17 +145,23 @@ mod win_pipe {
 
             let mut needed: u32 = 0;
             GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
-            if needed == 0 || needed > 64 * 1024 {
+            let min_size = std::mem::size_of::<TOKEN_USER>();
+            if (needed as usize) < min_size || needed > 64 * 1024 {
                 return None;
             }
-            let mut buf = vec![0u8; needed as usize];
+            // Use usize-aligned backing storage so casting to `*const TOKEN_USER` is always aligned
+            let word_size = std::mem::size_of::<usize>();
+            let words = (needed as usize).div_ceil(word_size);
+            let mut buf = vec![0usize; words];
+            let byte_cap = (words * word_size) as u32;
             if GetTokenInformation(
                 token,
                 TokenUser,
                 buf.as_mut_ptr().cast(),
-                needed,
+                byte_cap,
                 &mut needed,
             ) == 0
+                || (needed as usize) < min_size
             {
                 return None;
             }
@@ -177,8 +190,10 @@ mod win_pipe {
 
     impl Drop for PipeHandle {
         fn drop(&mut self) {
+            // Do NOT call DisconnectNamedPipe before CloseHandle: handles are never reused,
+            // and CloseHandle allows connected clients to finish draining buffered final responses
+            // (such as `system/shutdown`) before seeing EOF/ERROR_BROKEN_PIPE.
             unsafe {
-                DisconnectNamedPipe(self.0);
                 CloseHandle(self.0);
             }
         }
@@ -218,6 +233,9 @@ mod win_pipe {
             if buf.is_empty() {
                 return Ok(0);
             }
+            unsafe {
+                ResetEvent(self.event);
+            }
             let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
             ov.hEvent = self.event;
             let mut read: u32 = 0;
@@ -227,12 +245,22 @@ mod win_pipe {
                     self.handle.0,
                     buf.as_mut_ptr(),
                     to_read,
-                    &mut read,
+                    std::ptr::null_mut(),
                     &mut ov,
                 )
             };
             if ok != 0 {
-                return Ok(read as usize);
+                let done = unsafe { GetOverlappedResult(self.handle.0, &ov, &mut read, 1) };
+                return if done != 0 {
+                    Ok(read as usize)
+                } else {
+                    let e2 = unsafe { GetLastError() };
+                    if e2 == ERROR_BROKEN_PIPE {
+                        Ok(0)
+                    } else {
+                        Err(io::Error::from_raw_os_error(e2 as i32))
+                    }
+                };
             }
             let err = unsafe { GetLastError() };
             if err == ERROR_BROKEN_PIPE {
@@ -244,8 +272,9 @@ mod win_pipe {
             loop {
                 let wait = unsafe { WaitForSingleObject(self.event, 100) };
                 if wait == WAIT_OBJECT_0 {
+                    // Use bWait=1 so kernel completion is strictly finalized before returning & popping `ov`/`buf`
                     let done =
-                        unsafe { GetOverlappedResult(self.handle.0, &ov, &mut read, 0) };
+                        unsafe { GetOverlappedResult(self.handle.0, &ov, &mut read, 1) };
                     if done != 0 {
                         return Ok(read as usize);
                     }
@@ -277,16 +306,21 @@ mod win_pipe {
     pub struct OverlappedPipeWriter {
         handle: Arc<PipeHandle>,
         event: HANDLE,
+        stop: Arc<AtomicBool>,
     }
     unsafe impl Send for OverlappedPipeWriter {}
 
     impl OverlappedPipeWriter {
-        pub fn new(handle: Arc<PipeHandle>) -> io::Result<Self> {
+        pub fn new(handle: Arc<PipeHandle>, stop: Arc<AtomicBool>) -> io::Result<Self> {
             let ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
             if ev.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self { handle, event: ev })
+            Ok(Self {
+                handle,
+                event: ev,
+                stop,
+            })
         }
     }
 
@@ -303,6 +337,9 @@ mod win_pipe {
             if buf.is_empty() {
                 return Ok(0);
             }
+            unsafe {
+                ResetEvent(self.event);
+            }
             let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
             ov.hEvent = self.event;
             let mut written: u32 = 0;
@@ -312,22 +349,54 @@ mod win_pipe {
                     self.handle.0,
                     buf.as_ptr(),
                     to_write,
-                    &mut written,
+                    std::ptr::null_mut(),
                     &mut ov,
                 )
             };
             if ok != 0 {
-                return Ok(written as usize);
+                let done = unsafe { GetOverlappedResult(self.handle.0, &ov, &mut written, 1) };
+                return if done != 0 {
+                    Ok(written as usize)
+                } else {
+                    Err(io::Error::last_os_error())
+                };
             }
             let err = unsafe { GetLastError() };
             if err != ERROR_IO_PENDING {
                 return Err(io::Error::from_raw_os_error(err as i32));
             }
-            let done = unsafe { GetOverlappedResult(self.handle.0, &ov, &mut written, 1) };
-            if done != 0 {
-                Ok(written as usize)
-            } else {
-                Err(io::Error::last_os_error())
+            // Bounded wait (5s) + stop-flag check so a stalled `jobs/subscribe` client never blocks
+            // `JobManager::emit` or `system/shutdown` indefinitely.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let wait = unsafe { WaitForSingleObject(self.event, 100) };
+                if wait == WAIT_OBJECT_0 {
+                    let done =
+                        unsafe { GetOverlappedResult(self.handle.0, &ov, &mut written, 1) };
+                    return if done != 0 {
+                        Ok(written as usize)
+                    } else {
+                        Err(io::Error::last_os_error())
+                    };
+                }
+                if wait == WAIT_TIMEOUT {
+                    if self.stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                        unsafe {
+                            CancelIoEx(self.handle.0, &ov);
+                            let _ = GetOverlappedResult(self.handle.0, &ov, &mut written, 1);
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "named pipe write timed out or server stopped",
+                        ));
+                    }
+                    continue;
+                }
+                unsafe {
+                    CancelIoEx(self.handle.0, &ov);
+                    let _ = GetOverlappedResult(self.handle.0, &ov, &mut written, 1);
+                }
+                return Err(io::Error::last_os_error());
             }
         }
 
@@ -339,17 +408,13 @@ mod win_pipe {
     pub fn create_pipe_instance(
         pipe_w: &[u16],
         first_instance: bool,
-        sd: Option<&OwnedSecurityDescriptor>,
+        sd: &OwnedSecurityDescriptor,
     ) -> Result<HANDLE, u32> {
         let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
         if first_instance {
             open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
         }
-        let mut sa = sd.map(|d| d.as_security_attributes());
-        let sa_ptr = sa
-            .as_mut()
-            .map(|s| s as *const SECURITY_ATTRIBUTES)
-            .unwrap_or(std::ptr::null());
+        let sa = sd.as_security_attributes();
         let handle = unsafe {
             CreateNamedPipeW(
                 pipe_w.as_ptr(),
@@ -359,7 +424,7 @@ mod win_pipe {
                 64 * 1024,
                 64 * 1024,
                 0,
-                sa_ptr,
+                &sa as *const SECURITY_ATTRIBUTES,
             )
         };
         if handle == INVALID_HANDLE_VALUE {
@@ -407,7 +472,7 @@ mod win_pipe {
             let wait = unsafe { WaitForSingleObject(ev, 100) };
             if wait == WAIT_OBJECT_0 {
                 let mut dummy: u32 = 0;
-                let done = unsafe { GetOverlappedResult(handle, &ov, &mut dummy, 0) };
+                let done = unsafe { GetOverlappedResult(handle, &ov, &mut dummy, 1) };
                 return if done != 0 {
                     AcceptResult::Connected
                 } else {
@@ -444,12 +509,12 @@ pub fn serve_ipc(core: Arc<AssetCore>, endpoint: &str) -> AssetResult<()> {
     };
 
     let pipe_w: Vec<u16> = endpoint.encode_utf16().chain(std::iter::once(0)).collect();
-    let sd = OwnedSecurityDescriptor::current_user_only();
+    let sd = OwnedSecurityDescriptor::current_user_only()?;
     let stop = Arc::new(AtomicBool::new(false));
     let mut first_instance = true;
 
     while !stop.load(Ordering::Relaxed) {
-        let handle = match create_pipe_instance(&pipe_w, first_instance, sd.as_ref()) {
+        let handle = match create_pipe_instance(&pipe_w, first_instance, &sd) {
             Ok(h) => h,
             Err(code) => {
                 return Err(AssetError::io(format!(
@@ -479,7 +544,7 @@ pub fn serve_ipc(core: Arc<AssetCore>, endpoint: &str) -> AssetResult<()> {
         let Ok(reader) = OverlappedPipeReader::new(Arc::clone(&shared), Arc::clone(&stop)) else {
             continue;
         };
-        let Ok(writer) = OverlappedPipeWriter::new(shared) else {
+        let Ok(writer) = OverlappedPipeWriter::new(shared, Arc::clone(&stop)) else {
             continue;
         };
         let core_clone = Arc::clone(&core);
@@ -498,12 +563,23 @@ pub fn serve_ipc(core: Arc<AssetCore>, endpoint: &str) -> AssetResult<()> {
 pub fn call_ipc(endpoint: &str, method: &str, params: Value) -> AssetResult<JsonRpcResponse> {
     use std::fs::OpenOptions;
     use std::io::BufReader;
+    use std::time::{Duration, Instant};
 
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(endpoint)
-        .map_err(|e| AssetError::io(format!("failed to connect to pipe '{endpoint}': {e}")))?;
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut file = loop {
+        match OpenOptions::new().read(true).write(true).open(endpoint) {
+            Ok(f) => break f,
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                return Err(AssetError::io(format!(
+                    "failed to connect to pipe '{endpoint}': {e}"
+                )));
+            }
+        }
+    };
 
     let req = serde_json::json!({
         "jsonrpc": "2.0",
@@ -523,17 +599,36 @@ pub fn call_ipc(endpoint: &str, method: &str, params: Value) -> AssetResult<Json
 #[cfg(not(windows))]
 pub fn serve_ipc(core: Arc<AssetCore>, endpoint: &str) -> AssetResult<()> {
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::UnixListener;
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
     use std::time::Duration;
 
     let path = Path::new(endpoint);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        // Tighten directory permissions before bind to eliminate socket-creation TOCTOU
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        if !parent.as_os_str().is_empty() {
+            let existed = parent.exists();
+            if !existed {
+                std::fs::create_dir_all(parent)?;
+            }
+            // Only tighten permissions on directories we created or private `hbrip-*` dirs
+            // (never chmod arbitrary user directories such as `$HOME`).
+            let is_hbrip_dir = parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.starts_with("hbrip-"))
+                .unwrap_or(false);
+            if !existed || is_hbrip_dir {
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
     }
     if path.exists() {
+        // Refuse to steal a live daemon's socket; only remove stale dead socket files.
+        if UnixStream::connect(path).is_ok() {
+            return Err(AssetError::io(format!(
+                "IPC socket '{endpoint}' is already active in another process"
+            )));
+        }
         let _ = std::fs::remove_file(path);
     }
     let listener = UnixListener::bind(path)?;

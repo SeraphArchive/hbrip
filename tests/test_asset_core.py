@@ -173,7 +173,7 @@ def test_rust_cli_component_install_verifies_sha256(tmp_path):
     manifest = {
         "name": "dummy-tool",
         "version": "1.2.3",
-        "platform": "windows-x64",
+        "platform": "any",
         "files": {
             "bin/tool.txt": hashlib.sha256(payload_bytes).hexdigest(),
         },

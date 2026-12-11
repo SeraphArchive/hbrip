@@ -41,6 +41,10 @@ const LEGACY_PLAIN_COMMANDS: &[&str] = &[
     "data",
     "audio",
     "movies",
+    "extract",
+    "gamedata",
+    "make-langpack",
+    "masterbin-schema",
 ];
 
 const NATIVE_COMMANDS: &[&str] = &[
@@ -246,15 +250,22 @@ fn delegate_legacy_python(
         }
     }
 
-    // Forward leading --db for legacy `index` if not already supplied in legacy_argv
+    // Forward leading --db / --json for legacy subcommands that accept them
     let mut forward_args: Vec<String> = legacy_argv.to_vec();
+    let first_cmd = legacy_argv.first().map(String::as_str);
     if let Some(db) = &global.db_path {
-        if forward_args.first().map(String::as_str) == Some("index")
+        if matches!(first_cmd, Some("index" | "extract" | "gamedata"))
             && !has_flag(&forward_args, "--db")
         {
             forward_args.push("--db".to_string());
             forward_args.push(db.to_string_lossy().into_owned());
         }
+    }
+    if global.json
+        && matches!(first_cmd, Some("index" | "catalog"))
+        && !has_flag(&forward_args, "--json")
+    {
+        forward_args.push("--json".to_string());
     }
 
     // Prefer installed directory-based UnityPy Worker component (`--legacy-cli`)
@@ -338,8 +349,29 @@ fn should_delegate_legacy(rest: &[String]) -> bool {
     {
         return true;
     }
+    fn first_subcommand_skipping_globals(args: &[String]) -> Option<&str> {
+        let mut i = 1usize;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if a == "--data-dir" || a == "--db" {
+                i += 2;
+                continue;
+            }
+            if a.starts_with("--data-dir=")
+                || a.starts_with("--db=")
+                || a == "--json"
+                || a == "--read-only"
+            {
+                i += 1;
+                continue;
+            }
+            return Some(a);
+        }
+        None
+    }
+
     if first == "media" {
-        if let Some(sub) = rest.get(1).map(String::as_str) {
+        if let Some(sub) = first_subcommand_skipping_globals(rest) {
             if !matches!(sub, "info" | "scan" | "-h" | "--help") {
                 return true;
             }
@@ -349,10 +381,13 @@ fn should_delegate_legacy(rest: &[String]) -> bool {
         }
     }
     if first == "index" {
-        if let Some(sub) = rest.get(1).map(String::as_str) {
+        if let Some(sub) = first_subcommand_skipping_globals(rest) {
             if !matches!(sub, "status" | "build" | "gc" | "vacuum" | "-h" | "--help") {
                 return true;
             }
+        } else if has_flag(rest, "--db") {
+            // `hbrip index --db x.db` with no native subcommand -> legacy Python index
+            return true;
         }
         if has_flag(rest, "--bundles") {
             return true;
@@ -606,8 +641,8 @@ fn cmd_search(global: &GlobalOpts, args: &[String], cmd_name: &str) -> AssetResu
             "--sort" => {
                 let v = take_opt(args, &mut i, "--sort")?;
                 q.sort = match v.as_str() {
-                    "id" => SortOrder::IdAsc,
-                    "key" => SortOrder::KeyAsc,
+                    "id" | "id_asc" => SortOrder::IdAsc,
+                    "key" | "key_asc" => SortOrder::KeyAsc,
                     "key_desc" => SortOrder::KeyDesc,
                     _ => return Err(AssetError::invalid_argument(format!("invalid --sort '{v}'"))),
                 };
@@ -1137,6 +1172,11 @@ fn cmd_export(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
 
     let out = output_dir
         .ok_or_else(|| AssetError::invalid_argument("hbrip export requires --out <dir>"))?;
+    // Apply final `--source` and `--version-id` uniformly regardless of flag order
+    for a in &mut assets {
+        a.source = source.clone();
+        a.version_id = version_id;
+    }
     let core = build_core(global)?;
     let res = core.export_sync(
         &ExportRequest {
@@ -1883,6 +1923,10 @@ mod tests {
     fn legacy_routing_handles_flags_and_unknown_commands() {
         // Legacy commands & flags delegate
         assert!(should_delegate_legacy(&s(&["unpack", "a", "b"])));
+        assert!(should_delegate_legacy(&s(&["extract", "--bundles", "b"])));
+        assert!(should_delegate_legacy(&s(&["gamedata", "--game", "g"])));
+        assert!(should_delegate_legacy(&s(&["make-langpack", "--help"])));
+        assert!(should_delegate_legacy(&s(&["masterbin-schema", "--help"])));
         assert!(should_delegate_legacy(&s(&["advanced", "catalog"])));
         assert!(should_delegate_legacy(&s(&["index", "--game", "g"])));
         assert!(should_delegate_legacy(&s(&["index", "--aa", "aa"])));
@@ -1902,10 +1946,13 @@ mod tests {
         assert!(!should_delegate_legacy(&s(&["diff", "--from", "1", "--to", "2"])));
         assert!(!should_delegate_legacy(&s(&["serve", "--stdio"])));
         assert!(!should_delegate_legacy(&s(&["index", "status"])));
+        assert!(!should_delegate_legacy(&s(&["index", "--json", "status"])));
+        assert!(!should_delegate_legacy(&s(&["index", "--db", "x.db", "status"])));
         assert!(!should_delegate_legacy(&s(&["index", "build", "--limit", "10"])));
         assert!(!should_delegate_legacy(&s(&["index", "gc", "--vacuum"])));
         assert!(!should_delegate_legacy(&s(&["index", "vacuum"])));
         assert!(!should_delegate_legacy(&s(&["media", "info", "a.acb"])));
+        assert!(!should_delegate_legacy(&s(&["media", "--json", "info", "a.acb"])));
         assert!(!should_delegate_legacy(&s(&["catalog", "--no-local-list"])));
 
         // Single unknown command typo must NOT delegate to Python
