@@ -384,10 +384,18 @@ impl UnityWorkerClient {
         };
         if let Some(stderr) = child.stderr.take() {
             thread::spawn(move || {
-                let reader = BufReader::new(stderr);
-                for line in reader.lines().map_while(Result::ok) {
-                    if std::env::var("HBRIP_WORKER_DEBUG").is_ok() {
-                        eprintln!("[unitypy-worker stderr] {line}");
+                let mut reader = BufReader::new(stderr);
+                let mut buf = Vec::new();
+                loop {
+                    buf.clear();
+                    match reader.read_until(b'\n', &mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if std::env::var("HBRIP_WORKER_DEBUG").is_ok() {
+                                let line = String::from_utf8_lossy(&buf);
+                                eprint!("[unitypy-worker stderr] {line}");
+                            }
+                        }
                     }
                 }
             });

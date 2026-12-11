@@ -148,6 +148,11 @@ impl JobManager {
         let updated = {
             let Ok(mut map) = self.jobs.lock() else { return };
             let Some(slot) = map.get_mut(&id.0) else { return };
+            // Never overwrite an already-terminal job (e.g. cancelled before worker returned)
+            if slot.record.status.is_terminal() {
+                Self::prune_terminal_locked(&mut map);
+                return;
+            }
             slot.record.updated_at = utc_now_iso();
             match res {
                 Ok(val) => {
@@ -189,7 +194,7 @@ impl JobManager {
     }
 
     pub fn cancel(&self, id: &JobId) -> AssetResult<JobRecord> {
-        let updated = {
+        let (updated, transitioned) = {
             let mut map = self
                 .jobs
                 .lock()
@@ -198,14 +203,19 @@ impl JobManager {
                 .get_mut(&id.0)
                 .ok_or_else(|| AssetError::not_found(format!("job '{}' not found", id.0)))?;
             slot.cancel.store(true, Ordering::Relaxed);
-            if !slot.record.status.is_terminal() {
+            let transitioned = if !slot.record.status.is_terminal() {
                 slot.record.status = JobStatus::Cancelled;
                 slot.record.error = Some(AssetError::cancelled("cancelled by user"));
                 slot.record.updated_at = utc_now_iso();
-            }
-            slot.record.clone()
+                true
+            } else {
+                false
+            };
+            (slot.record.clone(), transitioned)
         };
-        self.emit(&updated);
+        if transitioned {
+            self.emit(&updated);
+        }
         Ok(updated)
     }
 

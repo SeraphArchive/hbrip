@@ -380,6 +380,7 @@ impl AssetCore {
                 "masterdata/diff".to_string(),
                 "index/status".to_string(),
                 "index/build".to_string(),
+                "index/gc".to_string(),
                 "versions/list".to_string(),
                 "versions/diff".to_string(),
                 "jobs/get".to_string(),
@@ -925,12 +926,17 @@ impl AssetCore {
                 .or_else(|| result.text_preview.as_deref().map(|s| s.as_bytes().to_vec()));
             if let Some(raw) = raw_text_bytes {
                 let story_doc = decode_story_or_text(&raw, effective_key);
+                let worker_already_decrypted = result
+                    .metadata
+                    .get("decrypted_lua")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 result
                     .metadata
                     .insert("encoding".to_string(), Value::String(story_doc.encoding));
                 result.metadata.insert(
                     "encrypted_lua".to_string(),
-                    Value::Bool(story_doc.encrypted_lua),
+                    Value::Bool(story_doc.encrypted_lua || worker_already_decrypted),
                 );
                 result
                     .metadata
@@ -1056,9 +1062,46 @@ impl AssetCore {
                 &cfg.storage.preview_cache_dir
             };
             fs::create_dir_all(out_dir)?;
-            let cache_key = compute_preview_cache_key(req, lp);
+            let stamp_fp = fs::metadata(src_path)
+                .ok()
+                .map(|md| {
+                    let mt = md
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    format!("{lp}:{}:{mt}", md.len())
+                })
+                .unwrap_or_else(|| lp.to_string());
+            let cache_key = compute_preview_cache_key(req, &stamp_fp);
             let wav_dst = out_dir.join(format!("{cache_key}.wav"));
-            let mut from_cache = wav_dst.is_file();
+
+            let db_hit = if cfg.read_only_db {
+                self.open_db_ro().ok().and_then(|mut db| {
+                    db.get_derived_cache(&cache_key, Some(&stamp_fp))
+                        .ok()
+                        .flatten()
+                })
+            } else {
+                self.open_db_rw().ok().and_then(|mut db| {
+                    db.get_derived_cache(&cache_key, Some(&stamp_fp))
+                        .ok()
+                        .flatten()
+                })
+            };
+            let mut from_cache = db_hit
+                .as_ref()
+                .and_then(|(loc, _)| loc.as_deref())
+                .map(|p| Path::new(p).is_file())
+                .unwrap_or(false)
+                || wav_dst.is_file();
+            let final_wav = db_hit
+                .and_then(|(loc, _)| loc)
+                .filter(|p| Path::new(p).is_file())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| wav_dst.clone());
+
             if !from_cache {
                 let decode_src = if info.magic == "@UTF" {
                     info.paired_awb
@@ -1073,16 +1116,28 @@ impl AssetCore {
                     .storage
                     .temp_dir
                     .join(format!("prev-vgm-{}-{}", std::process::id(), next_nonce()));
+                let tmp_wav = out_dir.join(format!(
+                    "{cache_key}.tmp.{}.{}.wav",
+                    std::process::id(),
+                    next_nonce()
+                ));
                 let dec_res = decode_awb_subsong_to_wav(
                     &vg,
                     &decode_src,
                     1,
-                    &wav_dst,
+                    &tmp_wav,
                     Some(DEFAULT_HCA_KEYCODE),
                     &work_dir,
                 );
                 let _ = fs::remove_dir_all(&work_dir);
-                dec_res?;
+                if let Err(e) = dec_res {
+                    let _ = fs::remove_file(&tmp_wav);
+                    return Err(e);
+                }
+                if fs::rename(&tmp_wav, &wav_dst).is_err() {
+                    let _ = fs::copy(&tmp_wav, &wav_dst)?;
+                    let _ = fs::remove_file(&tmp_wav);
+                }
                 from_cache = false;
                 if !cfg.read_only_db {
                     if let Ok(mut db) = self.open_db_rw() {
@@ -1090,7 +1145,7 @@ impl AssetCore {
                         let _ = db.put_derived_cache(
                             &cache_key,
                             "audio_preview",
-                            Some(lp),
+                            Some(&stamp_fp),
                             Some(&wav_dst),
                             sz,
                             None,
@@ -1103,7 +1158,7 @@ impl AssetCore {
                 asset: req.asset.clone(),
                 kind: "audio".to_string(),
                 mime_type: "audio/wav".to_string(),
-                file_path: Some(wav_dst.to_string_lossy().into_owned()),
+                file_path: Some(final_wav.to_string_lossy().into_owned()),
                 text_preview: None,
                 json_preview: serde_json::to_value(&info).ok(),
                 width: None,
@@ -1550,10 +1605,17 @@ impl AssetCore {
                             .map(|p| p.to_string_lossy().into_owned())
                             .collect();
 
-                        let effective_glob = meta
-                            .internal_id
-                            .as_deref()
-                            .or(asset.key.as_deref());
+                        // Only forward internal_id/path_glob for address-keyed exports; for
+                        // whole-bundle (`AssetRef::by_bundle`) exports, `meta.internal_id` is the
+                        // Addressables bundle URL/RuntimePath and MUST NOT filter in-bundle objects!
+                        let (effective_glob, effective_iid) = if asset.key.is_some() {
+                            (
+                                meta.internal_id.as_deref().or(asset.key.as_deref()),
+                                meta.internal_id.as_deref(),
+                            )
+                        } else {
+                            (None, None)
+                        };
 
                         let resp = self.worker.call(
                             "export",
@@ -1563,7 +1625,7 @@ impl AssetCore {
                                 "staging_dir": staging_dir.to_string_lossy(),
                                 "types": req.types,
                                 "path_glob": effective_glob,
-                                "internal_id": meta.internal_id,
+                                "internal_id": effective_iid,
                                 "object": asset.object,
                                 "mesh_format": req.mesh_format.as_deref().unwrap_or("glb"),
                                 "raw_only": req.raw_only,
@@ -1806,12 +1868,16 @@ impl AssetCore {
                 version_id: req.version_id,
                 text: Some(req.table.clone()),
                 language: req.language.clone(),
-                limit: 100,
+                limit: 500,
                 ..Default::default()
             };
             let page = db.query(&q)?;
             let want_low = req.table.to_ascii_lowercase();
             let lang_low = req.language.as_deref().map(str::to_ascii_lowercase);
+            let matches_lang = |iid_low: &str| match &lang_low {
+                Some(l) => iid_low.contains(&format!("/{l}/")) || iid_low.contains(&format!("_{l}.")),
+                None => !iid_low.contains("/localize/"),
+            };
             let target_item = page
                 .items
                 .iter()
@@ -1821,11 +1887,9 @@ impl AssetCore {
                         .as_deref()
                         .unwrap_or("")
                         .to_ascii_lowercase();
-                    let lang_ok = match &lang_low {
-                        Some(l) => iid_low.contains(&format!("/{l}/")),
-                        None => !iid_low.contains("/localize/"),
-                    };
-                    it.key.eq_ignore_ascii_case(&req.table) && iid_low.contains("excel") && lang_ok
+                    it.key.eq_ignore_ascii_case(&req.table)
+                        && iid_low.contains("excel")
+                        && matches_lang(&iid_low)
                 })
                 .or_else(|| {
                     page.items.iter().find(|it| {
@@ -1834,14 +1898,26 @@ impl AssetCore {
                             .as_deref()
                             .unwrap_or("")
                             .to_ascii_lowercase();
-                        iid_low.contains("excel") && iid_low.contains(&want_low)
+                        iid_low.contains("excel")
+                            && iid_low.contains(&want_low)
+                            && matches_lang(&iid_low)
                     })
                 })
-                .or_else(|| page.items.first())
+                .or_else(|| {
+                    // Exact key match (non-Excel fixture/synthetic catalogs) only when language matches
+                    page.items.iter().find(|it| {
+                        let iid_low = it
+                            .internal_id
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        it.key.eq_ignore_ascii_case(&req.table) && matches_lang(&iid_low)
+                    })
+                })
                 .ok_or_else(|| {
                     AssetError::not_found(format!(
-                        "master table '{}' not found in catalog",
-                        req.table
+                        "master table '{}' (lang={:?}) not found in catalog",
+                        req.table, req.language
                     ))
                 })?;
 
@@ -2156,7 +2232,11 @@ impl AssetCore {
     }
 
     pub fn job_cancel(&self, id: &JobId) -> AssetResult<JobRecord> {
-        self.jobs.cancel(id)
+        let rec = self.jobs.cancel(id)?;
+        // Wake any queued jobs waiting on the concurrency gate so they observe cancellation immediately
+        let (_, cvar) = &*self.job_gate;
+        cvar.notify_all();
+        Ok(rec)
     }
 
     pub fn job_list(&self) -> Vec<JobRecord> {
@@ -2186,6 +2266,10 @@ impl AssetCore {
                         return;
                     }
                     active = cvar.wait(active).unwrap();
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    core.jobs.complete(&jid, Err(AssetError::cancelled("job cancelled before start")));
+                    return;
                 }
                 *active += 1;
             }
@@ -2345,16 +2429,29 @@ fn canonicalize_strip_verbatim(path: &Path) -> PathBuf {
     }
 }
 
-/// Normalize a path (including non-existent descendant subdirs) by canonicalizing its
-/// deepest existing ancestor, appending remaining components, and stripping `\\?\`.
+/// Normalize a path (including non-existent descendant subdirs and `..` segments) by
+/// lexically collapsing `.` / `..`, canonicalizing the deepest existing ancestor, appending
+/// remaining components, and stripping `\\?\`.
 fn normalize_path_for_guard(path: &Path) -> String {
-    let abs = if path.is_absolute() {
+    let raw_abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
     };
+    // Lexically collapse `.` and `..` FIRST so `/safe/nonexistent/../../protected` cannot bypass
+    // the deepest-existing-ancestor walk (`Path::file_name()` returns None on `..`).
+    let mut abs = PathBuf::new();
+    for comp in raw_abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                abs.pop();
+            }
+            other => abs.push(other.as_os_str()),
+        }
+    }
     let mut existing = abs.as_path();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     while !existing.exists() {
@@ -2615,14 +2712,24 @@ fn is_game_process_running_os() -> bool {
 
 #[cfg(target_os = "linux")]
 fn is_game_process_running_os() -> bool {
-    // Check `/proc/<pid>/cmdline` (not truncated 15-byte `comm`) so 18-char `HeavenBurnsRed.exe` matches!
+    // Check `/proc/<pid>/cmdline` argv[0] basename (not truncated 15-byte `comm` and not arbitrary args)
+    // and skip our own PID so `hbrip` CLI flags never self-trigger.
+    let self_pid = std::process::id().to_string();
     if let Ok(entries) = fs::read_dir("/proc") {
         for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let pid_str = fname.to_string_lossy();
+            if !pid_str.chars().all(|c| c.is_ascii_digit()) || pid_str == self_pid {
+                continue;
+            }
             let p = entry.path();
             if let Ok(cmdline) = fs::read(p.join("cmdline")) {
-                let low = String::from_utf8_lossy(&cmdline).to_ascii_lowercase();
-                if low.contains("heavenburnsred.exe") {
-                    return true;
+                if let Some(argv0) = cmdline.split(|&b| b == 0).next() {
+                    let arg0_str = String::from_utf8_lossy(argv0).to_ascii_lowercase();
+                    let base = arg0_str.rsplit(['/', '\\']).next().unwrap_or("");
+                    if base == "heavenburnsred.exe" {
+                        return true;
+                    }
                 }
             }
             if let Ok(comm) = fs::read_to_string(p.join("comm")) {
@@ -2640,13 +2747,23 @@ fn is_game_process_running_os() -> bool {
 
 #[cfg(target_os = "macos")]
 fn is_game_process_running_os() -> bool {
+    let self_pid = std::process::id().to_string();
     if let Ok(out) = std::process::Command::new("ps")
-        .args(["-axo", "args"])
+        .args(["-axo", "pid=,comm="])
         .output()
     {
-        let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-        if text.contains("heavenburnsred.exe") {
-            return true;
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let mut parts = line.trim().splitn(2, char::is_whitespace);
+            let pid = parts.next().unwrap_or("").trim();
+            let comm = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+            if pid == self_pid || comm.is_empty() {
+                continue;
+            }
+            let base = comm.rsplit(['/', '\\']).next().unwrap_or("");
+            if base == "heavenburnsred.exe" || base == "heavenburnsred" {
+                return true;
+            }
         }
     }
     false
@@ -2679,6 +2796,16 @@ mod tests {
         // Non-existent nested subdir under protected game root MUST be rejected on Windows too!
         let nested = fake_game.join("new_export_dir").join("sub");
         assert!(core.reject_game_dir_write(&nested).is_err());
+
+        // `..` traversal after a non-existent dir back into protected game root MUST be rejected!
+        let traversal = base
+            .join("safe_exports")
+            .join("nonexistent_dir")
+            .join("..")
+            .join("..")
+            .join("GameInstall")
+            .join("out");
+        assert!(core.reject_game_dir_write(&traversal).is_err());
 
         // Sibling unrelated dir MUST be allowed
         let ok_dir = base.join("safe_exports");

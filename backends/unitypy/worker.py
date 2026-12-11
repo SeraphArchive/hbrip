@@ -974,13 +974,22 @@ def _handle_export(params: dict, guard: PathGuard, cache: BoundedEnvCache) -> di
     norm_internal_base: str | None = None
     norm_internal_sub: str | None = None
     if isinstance(internal_id, str) and internal_id.strip():
-        ibase, isub = _split_subasset(internal_id.strip())
-        norm_internal_base = ibase.lower()
-        norm_internal_sub = isub.lower() if isub else None
+        raw_iid = internal_id.strip()
+        raw_iid_low = raw_iid.lower()
+        # Guard against Addressables bundle location IDs (HTTP URLs / RuntimePath / .bundle)
+        # which are NOT in-bundle object container paths.
+        is_bundle_loc = (
+            raw_iid_low.startswith(("http://", "https://", "{unityengine.addressableassets"))
+            or raw_iid_low.endswith(".bundle")
+        )
+        if not is_bundle_loc:
+            ibase, isub = _split_subasset(raw_iid)
+            norm_internal_base = ibase.lower()
+            norm_internal_sub = isub.lower() if isub else None
 
     all_paths = [target_bundle] + [p for p in dep_bundles if p != target_bundle]
 
-    if raw_only:
+    if raw_only and target_path_id is None:
         dst = _normalize_path(staging_dir / target_bundle.name)
         _atomic_copy_file(target_bundle, dst)
         rel = dst.relative_to(staging_dir).as_posix()

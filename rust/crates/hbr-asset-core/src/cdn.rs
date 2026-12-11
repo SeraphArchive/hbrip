@@ -172,6 +172,11 @@ pub fn fetch_single_bundle_with_budget(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.chars().all(|c| c == '0'))
     {
+        if !h.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(AssetError::invalid_argument(format!(
+                "invalid non-hex content_hash for CDN fetch: '{h}'"
+            )));
+        }
         format!("{}.bundle", h.to_ascii_lowercase())
     } else {
         sanitize_filename(&target.bundle_file)?

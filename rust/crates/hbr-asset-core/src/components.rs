@@ -261,6 +261,38 @@ pub fn install_component_archive(
             }
             let mut out = File::create(&dst)?;
             std::io::copy(&mut entry, &mut out)?;
+            drop(out);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Some(mode) = entry.unix_mode() {
+                    let safe_mode = mode & 0o777;
+                    if safe_mode != 0 {
+                        let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(safe_mode));
+                    }
+                }
+            }
+        }
+
+        // On Unix, ensure declared entrypoint executable bit is set even if archive omitted Unix mode
+        #[cfg(unix)]
+        if let Some(ep) = manifest.entrypoint.as_deref() {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(norm_ep) = normalize_manifest_rel(ep) {
+                if let Ok(ep_path) = safe_join_under(&stage, &norm_ep) {
+                    if ep_path.is_file() {
+                        if let Ok(md) = fs::metadata(&ep_path) {
+                            let cur = md.permissions().mode();
+                            if (cur & 0o111) == 0 {
+                                let _ = fs::set_permissions(
+                                    &ep_path,
+                                    fs::Permissions::from_mode((cur & 0o777) | 0o755),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Verify SHA-256 of every file declared in component.json
