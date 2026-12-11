@@ -28,6 +28,11 @@ vgmstream handles CRIWARE audio. Assets-only commands need neither.
 probe are source files. Downloaded media binaries, private extraction probes and
 tool caches stay ignored. For a fresh dump, regenerate explicitly with
 `python tools/gen_schema_from_dumpcs.py path/to/dump.cs hbrip/masterbin_schema.json`.
+The same generator is reachable from the packaged executable as
+`hbrip advanced masterbin-schema --dump path/to/dump.cs --out schema.json`, which
+is what a checkout needs when it can only run the tool instead of its source. Both
+delegate to `hbrip/schema.py`; keep that module as the only parser. The dump is
+read as text and never executed, so its origin does not change the trust model.
 Use the stubs generator only when its MemoryPackable attribute arguments are readable.
 
 ## Test inputs
@@ -57,6 +62,9 @@ is absent; an existing directory with only README is not a supplied fixture set.
   plain and advanced dispatch and the missing-game error/exit code.
 - Dependency/naming/export paths: run the relevant loader, naming and exporter
   tests, including closure caps, duplicate object IDs and malformed resources.
+  The catalog projections are covered by `test_catalog_locations` and
+  `test_catalog_dependencies`, both driven by the same synthetic catalog
+  builder and reading no game files.
 - Resume/concurrency: run ledger, scheduler and simple-resume tests; changing a
   selected type must not reuse another type set's completed ledger.
 - Formats: use synthetic byte vectors first. Real asset and media tests add

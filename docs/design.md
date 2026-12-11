@@ -10,6 +10,8 @@ separate maintainer operation.
 `entry.py` is the frozen executable entry point and calls
 `multiprocessing.freeze_support()`. The Python console script calls `hbrip.cli:main`.
 `simple.py` resolves input/output folders and delegates work to existing pipelines.
+The schema generator is an `advanced` command rather than a plain one, because it
+takes an explicit dump and destination instead of an install and output folder.
 
 Plain commands accept an output folder, or a game folder followed by an output
 folder. With one folder, discovery starts at the working directory and searches
@@ -33,17 +35,56 @@ underlying extractor would otherwise mean every supported type.
 ## Discovery and resolution
 
 `discovery.py` finds ordinary `StandaloneWindows64/*.bundle` files and downloaded
-`AssetBundleCache/<name-hash>/<content-hash>/__data` bundles. Cache bundle identifiers
-include both parent hashes, since the filename alone is shared by every entry.
+`AssetBundleCache/<name-hash>/<content-hash>/__data` bundles, plus Windows
+LocalLow download caches when enabled. Cache bundle identifiers include both
+parent hashes, since the filename alone is shared by every entry.
 
-`index.py` records CAB identity and asset path/type/path ID in SQLite. It is
-resumable and uses the catalog content hash as a rebuild gate. Type commands scan
-the available bundles once before selecting the bundles containing their types.
+`sources.py` and `local_assets.py` implement L0 effective catalog selection and
+bundle availability resolution:
+- Explicit `--catalog` overrides take precedence, followed by an exact full-hash
+  match against cached remote catalogs (`catalog_<localAssetHash>.bin`), and
+  otherwise the installed `aa/catalog.bin` (marking `possibly_stale` when
+  `localAssetHash` is absent or disagrees with `settings.json`).
+- `local_assets_list.json` in `resources.assets` is decrypted when readable to
+  compare `LocalAssetsManager.Contains` routing against on-disk files, falling
+  back to file-existence approximation with an explicit warning if unavailable.
+- Bundles are classified into `installed`, `cached`, `fetched`, `remote_only`,
+  `load_failed`, or `missing`.
+
+`index_db.py`, `index_engine.py`, `rust_meta.py`, `media_index.py`,
+`derived_cache.py`, and `version_diff.py` provide the normalized layered index
+(`.hbrip/asset_index.sqlite`):
+- L0 stores `version`, `bundle` (keyed by 32-byte content identity BLOB),
+  `version_bundle`, `local_file`, `asset_address`, `dependency`, and compressed
+  `catalog_snapshot` rows so unchanged bundles are reused across versions.
+- L1 stores `serialized_file`, `object` (numeric `class_id`, signed 64-bit
+  `path_id`, offsets/sizes without redundant empty paths), `external_ref`,
+  `container_mapping`, and `index_error` rows. Scanning prefers the bounded
+  block-level Rust reader (`rust/crates/hbr-unity-meta`) and falls back to
+  UnityPy on explicit `unsupported` format responses.
+- L2 (`derived_cache`) keys derived artifacts on content identity, dependency
+  fingerprint, decoder configuration, and parser revision with LRU pruning.
+- `media_file` incrementally indexes `Sound/` CRIWARE files (`@UTF`, `AFS2`,
+  `CRID`), pairs ACB/AWB banks by `StreamAwbHash`, and cross-references catalog
+  addresses.
+- Keyset-paginated `browse` queries and `diff` version comparisons are exposed
+  through `hbrip advanced`.
 
 `catalog.py` parses the Addressables v2 binary catalog and derives address/label
 maps and dependency edges. An asset's first dependency is its owning bundle;
 additional dependencies are loaded through the dependency graph rather than
 treated as duplicate owners. `catalog_write.py` produces human-readable manifests.
+`catalog_locations.py` writes an opt-in, versioned key-to-location projection
+(`hbrip catalog --resource-locations`) that keeps every competing location and
+each location's own provider, recorded type and nullable owner bundle. It is
+refused when the key list repeats a decoded key, because the parser's key dict
+is last-wins and the earlier locations are no longer available.
+`catalog_dependencies.py` writes a second opt-in projection
+(`hbrip catalog --bundle-dependencies`) of each location's own ordered declared
+dependency edges, including edges whose bundle filename cannot be named. It
+shares the parser and the same two refusals but has its own collision and
+digest checks, and it reads no bundle file. An opt-in run tests both refusal
+conditions before it writes the default artifacts or prints success.
 
 `loader.py` loads the target bundle and its dependency closure. Catalog edges are
 preferred where available; external CAB references can be resolved through the

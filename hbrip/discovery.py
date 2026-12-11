@@ -36,18 +36,34 @@ def _standalone_dirs(path):
     yield path / "HeavenBurnsRed_Data" / "StreamingAssets" / "aa" / "StandaloneWindows64"
 
 
-def discover_bundles(path):
+def discover_bundles(path, *, extra_cache_dirs=(), include_windows_cache=False):
     """Every on-disk bundle for an install: ``StandaloneWindows64/*.bundle`` plus,
-    when present, every ``AssetBundleCache/<name>/<hash>/__data``. Returns a sorted
-    list of unique string paths."""
+    when present, every ``AssetBundleCache/<name>/<hash>/__data`` and any
+    additional Unity download cache roots (``<bundleName>/<hash>/__data``).
+    Returns a sorted list of unique string paths."""
     seen = set()
     for d in _standalone_dirs(path):
         if d.is_dir():
             for b in d.glob("*.bundle"):
                 seen.add(str(b))
+    cache_dirs = []
     cache = find_asset_bundle_cache(path)
     if cache is not None:
-        for b in cache.glob("*/*/__data"):
+        cache_dirs.append(cache)
+    for extra in extra_cache_dirs:
+        p = pathlib.Path(extra)
+        if p.is_dir():
+            cache_dirs.append(p)
+    if include_windows_cache:
+        import os, sys
+        if sys.platform == "win32":
+            prof = os.environ.get("USERPROFILE")
+            if prof:
+                u_cache = pathlib.Path(prof) / "AppData" / "LocalLow" / "Unity" / "wfs_HeavenBurnsRed"
+                if u_cache.is_dir():
+                    cache_dirs.append(u_cache)
+    for cdir in cache_dirs:
+        for b in cdir.glob("*/*/__data"):
             seen.add(str(b))
     return sorted(seen)
 

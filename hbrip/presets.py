@@ -100,7 +100,9 @@ def _preset_worker(args):
     """Picklable pool worker: extract one bundle with a path_set filter into the
     staging dir. Never raises -- a bad bundle is reported, not fatal."""
     from . import extract as _extract
-    target, index_db, staging, catalog_db, max_bundles, path_set_list = args
+    from .exporters import text as _text
+    target, index_db, staging, catalog_db, max_bundles, path_set_list, schema = args
+    _text.ACTIVE_SCHEMA = schema
     try:
         files = _extract.extract_bundle(
             target, index_db, staging, types=None, catalog_db=catalog_db,
@@ -116,6 +118,8 @@ def _resolve(aa_dir, out, preset, roots):
     (builds a full index of the bundles dir first)."""
     from . import catalog as _catalog, config as _config
     from .index import Index, build_index
+    from .index_db import AssetIndexDB
+    from .index_engine import build_l0_index
     aa = pathlib.Path(aa_dir)
     sw = aa / "StandaloneWindows64"
     rules = preset_rules(preset, roots)
@@ -124,7 +128,15 @@ def _resolve(aa_dir, out, preset, roots):
     meta.mkdir(parents=True, exist_ok=True)
     if cat_bin.exists():
         try:
-            cat = _catalog.Catalog.read_binary(str(cat_bin))
+            index_db = meta / "index.sqlite"
+            with AssetIndexDB(index_db) as db:
+                summary, cat, _sel, res = build_l0_index(
+                    db,
+                    aa_dir=aa,
+                    auto_detect_windows=False,
+                    load_local_list=False,
+                    save_snapshot=False,
+                )
             cat_db = meta / "catalog.sqlite"
             _catalog.build_catalog_db(cat, str(cat_db),
                                       catalog_hash=_config.read_catalog_hash(aa))
@@ -132,10 +144,7 @@ def _resolve(aa_dir, out, preset, roots):
             return targets, bundles, str(cat_db)
         except Exception:
             pass  # fall through to index backend
-    # index backend: full index of all discovered bundles (resumable + content-
-    # version gated), then filter. Always (re)build so newly-downloaded bundles
-    # are picked up; an up-to-date index just passes the gate and skips every
-    # bundle. discover_bundles() also covers bilibili's AssetBundleCache layout.
+    # index backend: incremental index of all discovered bundles, then filter.
     index_db = meta / "index.sqlite"
     build_index(discover_bundles(aa), str(index_db),
                 catalog_hash=_config.read_catalog_hash(aa))
@@ -148,10 +157,26 @@ def _resolve(aa_dir, out, preset, roots):
 
 
 def run_preset(preset, aa_dir, out, *, base_lang="ja", roots=None,
-               resolve_only=False, workers=None, budget=None, unity_version=None):
-    from . import scheduler
+               resolve_only=False, workers=None, budget=None, unity_version=None,
+               schema=None):
+    """``schema`` is a path to a MasterBin schema for this run. ``None`` keeps the
+    schema shipped beside the module. The file is only read; it is not copied
+    over that shipped schema. Its SHA-256 is printed so a caller can record which
+    schema the decoded tables came from."""
+    from . import scheduler, masterbin
     from .index import build_index
     _apply_unity_version(unity_version)
+    schema_note = ""
+    loaded = None
+    if schema is not None:
+        # One read. Workers receive the parsed document, so a later edit of the
+        # file cannot change what they decode or disagree with the digest.
+        try:
+            loaded, schema_note = masterbin.read_schema(schema)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"hbrip: {exc}")
+        if not isinstance(loaded.get("classes"), dict) or not isinstance(loaded.get("enums"), list):
+            raise SystemExit(f"hbrip: {schema} is not a master schema (needs classes and enums)")
     out = pathlib.Path(out)
     pdir = out / preset
     pdir.mkdir(parents=True, exist_ok=True)
@@ -172,7 +197,7 @@ def run_preset(preset, aa_dir, out, *, base_lang="ja", roots=None,
         build_index([pathlib.Path(b) for b in bundles], str(index_db))
     maxb = scheduler.plan_max_bundles(scheduler.resolve_budget(budget))
     tlist = sorted(targets)
-    args = [(b, str(index_db), str(staging), catalog_db, maxb, tlist) for b in bundles]
+    args = [(b, str(index_db), str(staging), catalog_db, maxb, tlist, loaded) for b in bundles]
     acc = {"done": 0, "failed": 0, "files": 0}
 
     def on_result(r):
@@ -203,7 +228,9 @@ def run_preset(preset, aa_dir, out, *, base_lang="ja", roots=None,
     report = {"preset": preset, "base_lang": base_lang, "assets": len(targets),
               "bundles": len(names), "extracted_files": acc["files"],
               "relocated_files": moved, "failed_bundles": acc.get("failed", 0),
-              "langs": langs}
+              "langs": langs, "schemaDigest": schema_note}
     (pdir / "_report.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
     print(f"{preset}: {moved} files -> {pdir}  (report: {pdir / '_report.json'})")
+    if schema_note:
+        print(f"schema: {schema_note}")
     return 0

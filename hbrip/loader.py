@@ -9,13 +9,16 @@ _CAB = re.compile(r"CAB-[0-9a-fA-F]+")
 
 
 class BundleLoader:
-    def __init__(self, index, dep_map=None, max_bundles=None):
+    def __init__(self, index, dep_map=None, max_bundles=None, dep_path_resolver=None):
         self.index = index
         # Optional {bundle_filename: [dep_bundle_filename, ...]} from the
         # Addressables catalog -- a *pre-flattened* dependency closure per owner
         # bundle (see catalog.Catalog.bundle_deps). When present it gives the
         # exact closure in one hop instead of guessing via CAB externals.
         self.dep_map = dep_map or {}
+        # Optional callable (dep_bundle_filename -> local_path | None) so
+        # dependency closures can span installed, cached, and fetched bundles.
+        self.dep_path_resolver = dep_path_resolver
         # RAM-scaled cap (resolved lazily in load_closure_env when None).
         self.max_bundles = max_bundles
         # Set True when the cap is hit with dependencies still pending -- the
@@ -33,12 +36,17 @@ class BundleLoader:
 
     def catalog_dep_paths(self, target):
         """Full paths of ``target``'s catalog dependency bundles (the flattened
-        closure), resolved against the target's own directory. Empty without a
-        dep_map or when the target isn't a catalog owner bundle."""
+        closure), resolved via ``dep_path_resolver`` when supplied or against
+        the target's own directory. Empty without a dep_map or when the target
+        isn't a catalog owner bundle."""
         if not self.dep_map:
             return []
         bdir = pathlib.Path(target).parent
-        return [str(bdir / dep) for dep in self.dep_map.get(pathlib.Path(target).name, [])]
+        out = []
+        for dep in self.dep_map.get(pathlib.Path(target).name, []):
+            resolved = self.dep_path_resolver(dep) if self.dep_path_resolver else None
+            out.append(resolved if resolved else str(bdir / dep))
+        return out
 
     def _load_catalog_deps(self, env, target, loaded_paths, cap, exists=os.path.exists):
         """Load the target's catalog dependency bundles into ``env``. Skips

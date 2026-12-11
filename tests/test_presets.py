@@ -103,14 +103,29 @@ def test_bundle_id_identifies_cache_bundles_by_dirs():
 
 
 def _stub_index(db, rows):
-    con = sqlite3.connect(str(db))
-    con.executescript(
-        "CREATE TABLE asset(bundle TEXT, cab TEXT, asset_path TEXT, type TEXT, path_id INTEGER);"
-        "CREATE TABLE cab(cab TEXT PRIMARY KEY, bundle TEXT);"
-        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);"
-        "CREATE TABLE done_bundle(bundle TEXT PRIMARY KEY);")
-    con.executemany("INSERT INTO asset VALUES(?,?,?,?,?)", rows)
-    con.commit(); con.close()
+    from hbrip.index_db import (
+        AssetIndexDB,
+        BundleL1Scan,
+        STANDARD_UNITY_CLASS_IDS,
+        SerializedFileScan,
+        stable_installation_id,
+    )
+    by_bundle: dict[str, list] = {}
+    for bpath, cab, apath, tname, pid in rows:
+        by_bundle.setdefault(bpath, []).append((cab, apath, tname, pid))
+    with AssetIndexDB(db) as adb:
+        for bpath, items in by_bundle.items():
+            p = pathlib.Path(bpath)
+            bid, _ = adb.register_standalone_bundle(p, installation_id=stable_installation_id(p.parent))
+            by_cab: dict[str, list] = {}
+            for cab, apath, tname, pid in items:
+                by_cab.setdefault(cab, []).append((apath, tname, pid))
+            sfs = []
+            for cab, entries in by_cab.items():
+                objs = tuple((pid, STANDARD_UNITY_CLASS_IDS.get(tname, 49), 0, 10) for _, tname, pid in entries)
+                conts = tuple((apath, 0, pid) for apath, _, pid in entries if apath)
+                sfs.append(SerializedFileScan(cab, 22, "0.0.0", 19, objs, (), conts))
+            adb.commit_l1_scan(bid, BundleL1Scan(serialized_files=tuple(sfs)))
 
 
 def test_run_preset_resolve_only_writes_manifest(tmp_path):

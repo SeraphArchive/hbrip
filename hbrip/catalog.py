@@ -12,6 +12,7 @@ All integers are little-endian.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import pathlib
 import sqlite3
@@ -215,6 +216,22 @@ def _bundle_file(loc: "Location") -> str | None:
     return None
 
 
+def dependency_bundle_files(loc: "Location") -> list[str]:
+    """Ordered bundle files among a location's dependencies (its load set)."""
+    return [f for f in (_bundle_file(d) for d in loc.dependencies
+                        if _is_bundle_location(d)) if f]
+
+
+def owner_bundle(loc: "Location") -> str | None:
+    """The location's owning bundle file: its first dependency bundle, or the
+    location's own bundle when it is a bundle entry. ``None`` means no owner
+    could be resolved from the catalog; callers must retain that location."""
+    deps = dependency_bundle_files(loc)
+    if deps:
+        return deps[0]
+    return _bundle_file(loc) if _is_bundle_location(loc) else None
+
+
 def _read_location(r: _Reader, off: int, cache: dict) -> Location:
     """ResourceLocation.Read. ``cache`` (offset -> Location) dedups shared
     dependency locations and breaks cycles."""
@@ -247,31 +264,52 @@ class Catalog:
     locator_id: str | None
     build_result_hash: str | None
     resources: dict = field(default_factory=dict)  # key -> [Location]
+    catalog_sha256: str | None = None  # SHA-256 of the exact catalog.bin bytes parsed
+    # Decoded keys that occurred more than once in the key list, in encounter
+    # order. ``resources`` keeps its existing last-wins assignment (default
+    # extraction is unchanged); this list exists so an opt-in consumer can
+    # refuse a view it cannot represent without loss.
+    key_collisions: list = field(default_factory=list)
 
     @classmethod
     def read_binary(cls, path) -> "Catalog":
         with open(path, "rb") as f:
             data = f.read()
+        return cls.read_bytes(data)
+
+    @classmethod
+    def read_bytes(cls, data: bytes) -> "Catalog":
         r = _Reader(data)
         h = _read_header(r)
         locator = r.read_encoded_string(h["id_off"])
         build_hash = r.read_encoded_string(h["build_hash_off"])
         resources: dict = {}
+        key_collisions: list = []
         loc_cache: dict = {}
         kl = r.read_offset_array(h["keys_off"])
         for i in range(0, len(kl), 2):
             key = _decode_v2(r, kl[i])
             locs = [_read_location(r, o, loc_cache) for o in r.read_offset_array(kl[i + 1])]
+            # Dict membership is the right test: Python-equal keys collide here
+            # even with different decoded types (True and 1), and the assignment
+            # below discards the earlier location list. Record the key so the
+            # loss is visible; do not change what ``resources`` contains.
+            if key in resources:
+                key_collisions.append(key)
             resources[key] = locs
-        return cls(locator, build_hash, resources)
+        # The digest covers the same bytes the parser consumed above: it measures
+        # the catalog input, not the bundles the catalog points at.
+        return cls(locator, build_hash, resources, hashlib.sha256(data).hexdigest(),
+                   key_collisions)
 
     # --- derived views ---
     def bundle_locations(self) -> dict[str, "Location"]:
         """On-disk bundle filename -> its (first-seen) bundle Location."""
         out: dict[str, Location] = {}
+        seen: set[int] = set()
         for locs in self.resources.values():
             for loc in locs:
-                _collect_bundle_locs(loc, out)
+                _collect_bundle_locs(loc, out, seen)
         return out
 
     def bundle_deps(self) -> dict[str, list[str]]:
@@ -282,17 +320,20 @@ class Catalog:
         location, whose ordered dependency-bundle list is ``[owning_bundle,
         *dependency_bundles]``. We aggregate those per owner."""
         out: dict[str, list[str]] = {}
+        seen_sets: dict[str, set[str]] = {}
         for locs in self.resources.values():
             for loc in locs:
                 db = [f for f in (_bundle_file(d) for d in loc.dependencies
                                   if _is_bundle_location(d)) if f]
                 if not db:
                     continue
-                owner, deps = db[0], db[1:]
-                seen = out.setdefault(owner, [])
-                for dep in deps:
+                owner = db[0]
+                out_list = out.setdefault(owner, [])
+                seen = seen_sets.setdefault(owner, set())
+                for dep in db[1:]:
                     if dep != owner and dep not in seen:
-                        seen.append(dep)
+                        seen.add(dep)
+                        out_list.append(dep)
         return out
 
     def address_to_bundles(self) -> dict[str, list[str]]:
@@ -304,12 +345,18 @@ class Catalog:
             if not isinstance(key, str):
                 continue
             bundles: list[str] = []
+            seen: set[str] = set()
             for loc in locs:
-                candidates = ([loc] if _is_bundle_location(loc) else []) + list(loc.dependencies)
-                for c in candidates:
+                if _is_bundle_location(loc):
+                    bf = _bundle_file(loc)
+                    if bf and bf not in seen:
+                        seen.add(bf)
+                        bundles.append(bf)
+                for c in loc.dependencies:
                     if _is_bundle_location(c):
                         bf = _bundle_file(c)
-                        if bf and bf not in bundles:
+                        if bf and bf not in seen:
+                            seen.add(bf)
                             bundles.append(bf)
             if bundles:
                 out[key] = bundles
@@ -327,11 +374,18 @@ class Catalog:
             if not isinstance(key, str):
                 continue
             owners: list[str] = []
+            seen: set[str] = set()
             for loc in locs:
-                db = [f for f in (_bundle_file(d) for d in loc.dependencies
-                                  if _is_bundle_location(d)) if f]
-                owner = db[0] if db else (_bundle_file(loc) if _is_bundle_location(loc) else None)
-                if owner and owner not in owners:
+                owner = None
+                for d in loc.dependencies:
+                    if _is_bundle_location(d):
+                        owner = _bundle_file(d)
+                        if owner:
+                            break
+                if owner is None and _is_bundle_location(loc):
+                    owner = _bundle_file(loc)
+                if owner and owner not in seen:
+                    seen.add(owner)
                     owners.append(owner)
             if owners:
                 out[key] = owners

@@ -1,5 +1,5 @@
 from __future__ import annotations
-import argparse, pathlib, sys
+import argparse, json, pathlib, sys
 from . import config  # noqa
 from .index import build_index, Index
 from .ledger import Ledger
@@ -26,14 +26,142 @@ def _bundles(d):
     return [pathlib.Path(p) for p in discover_bundles(d)]
 
 
+def _build_asset_state_and_roots(a, game_or_aa):
+    from .sources import AssetState, discover_cache_roots, read_windows_playerprefs_state
+
+    state = AssetState()
+    if getattr(a, "read_playerprefs", False):
+        state = read_windows_playerprefs_state()
+    asset_hash = getattr(a, "asset_hash", None) or state.local_asset_hash
+    asset_ver = getattr(a, "asset_version", None) or state.local_asset_version
+    state = AssetState(
+        local_asset_hash=asset_hash,
+        local_asset_version=asset_ver,
+        local_unity_version=state.local_unity_version,
+        channel=getattr(a, "channel", None) or state.channel,
+        build_id=state.build_id,
+    )
+    roots = discover_cache_roots(
+        game_or_aa,
+        unity_cache_dirs=getattr(a, "cache_dir", None) or (),
+        remote_catalog_dirs=getattr(a, "remote_catalog_dir", None) or (),
+        fetched_cache_dir=getattr(a, "fetched_cache_dir", None),
+        auto_detect_windows=not getattr(a, "no_auto_cache", False),
+    )
+    return state, roots
+
+
 def cmd_index(a):
+    from .index_db import AssetIndexDB
+    from .index_engine import build_l0_index, ensure_l1_for_bundles, scan_l1_bundles
+    from .media_index import index_sound_directories
+
+    db_path = pathlib.Path(a.db)
+    if getattr(a, "status", False):
+        with AssetIndexDB(db_path, read_only=True) as db:
+            st = db.index_status()
+        if getattr(a, "json_out", False):
+            print(json.dumps(st, ensure_ascii=False, indent=2))
+        else:
+            print(f"version={st['version_id']} addresses={st.get('address_count', 0)} "
+                  f"objects={st['object_count']} media={st['media_file_count']} "
+                  f"errors={st['error_count']} bundles={st['bundles_by_status']}")
+        return 0
+
+    if getattr(a, "gc", False):
+        with AssetIndexDB(db_path) as db:
+            removed = db.gc_unreachable_bundles()
+            space = db.space_stats()
+        if getattr(a, "json_out", False):
+            print(json.dumps({"gc_removed_bundles": removed, "space": space}, ensure_ascii=False, indent=2))
+        else:
+            print(f"gc: removed {removed} unreachable bundle(s); db={space['total_bytes']} B")
+        return 0
+
+    mode = getattr(a, "mode", None) or scheduler.MODE_BALANCED
+    backend = getattr(a, "backend", None) or "auto"
+    budget = _parse_size(getattr(a, "memory_budget", None))
+
+    if getattr(a, "game", None) or getattr(a, "aa", None) or getattr(a, "catalog", None):
+        game_root = pathlib.Path(a.game) if getattr(a, "game", None) else None
+        aa_dir = pathlib.Path(a.aa) if getattr(a, "aa", None) else (
+            config.GamePaths.detect(game_root).catalog_dir if game_root else None
+        )
+        state, roots = _build_asset_state_and_roots(a, game_root or aa_dir)
+        out_summary = {}
+        with AssetIndexDB(db_path) as db:
+            l0_summary, _cat, sel, res = build_l0_index(
+                db,
+                game_root=game_root,
+                aa_dir=aa_dir,
+                explicit_catalog=getattr(a, "catalog", None),
+                asset_state=state,
+                cache_roots=roots,
+                auto_detect_windows=not getattr(a, "no_auto_cache", False),
+                load_local_list=not getattr(a, "no_local_list", False),
+            )
+            out_summary["l0"] = l0_summary
+            out_summary["routing_mode"] = res.routing_mode
+            out_summary["discrepancies"] = len(res.discrepancies)
+            vid = l0_summary["version_id"]
+
+            if getattr(a, "media", False):
+                sdirs = []
+                if game_root is not None:
+                    sd = config.GamePaths.detect(game_root).sound_dir
+                    if sd.is_dir():
+                        sdirs.append(("install", sd))
+                for psd in roots.persistent_sound_dirs:
+                    sdirs.append(("persistent", psd))
+                out_summary["media"] = index_sound_directories(db, sdirs, version_id=vid)
+
+            on_demand = getattr(a, "on_demand", None) or []
+            if on_demand:
+                prog = ensure_l1_for_bundles(db, on_demand, version_id=vid, backend=backend)
+                out_summary["l1"] = prog.as_dict()
+            elif not getattr(a, "l0_only", False):
+                prog = scan_l1_bundles(
+                    db,
+                    version_id=vid,
+                    backend=backend,
+                    mode=mode,
+                    workers=a.workers,
+                    budget=budget,
+                    limit=getattr(a, "limit", None),
+                )
+                out_summary["l1"] = prog.as_dict()
+
+        if getattr(a, "json_out", False):
+            print(json.dumps(out_summary, ensure_ascii=False, indent=2))
+        else:
+            l0 = out_summary["l0"]
+            stale_tag = " [possibly_stale]" if l0["possibly_stale"] else ""
+            print(
+                f"L0 v{l0['version_id']} ({l0['catalog_source']}{stale_tag}): "
+                f"{l0['total_bundles']} bundles (reused={l0['reused_indexed_bundles']}, "
+                f"new={l0['new_bundles']}), routing={out_summary['routing_mode']}"
+            )
+            if "l1" in out_summary:
+                l1 = out_summary["l1"]
+                print(
+                    f"L1: scanned={l1['scanned']} failed={l1['failed']} "
+                    f"pending={l1['pending']} elapsed={l1['elapsed_sec']}s"
+                )
+            if "media" in out_summary:
+                m = out_summary["media"]
+                print(f"media: total={m['total']} scanned={m['scanned']} reused={m['reused']} paired={m['paired']}")
+        return 0
+
+    if not a.bundles:
+        raise SystemExit("hbrip index: pass --bundles <dir>, --game <dir>, --aa <dir>, --status, or --gc")
     bundles = _bundles(a.bundles)
     cat = config.read_catalog_hash(pathlib.Path(a.bundles).parent)
     p, task = _bar(len(bundles), "index")
     with p:
         build_index(bundles, a.db, workers=a.workers,
-                    budget=_parse_size(a.memory_budget),
-                    catalog_hash=cat, progress=lambda n: p.advance(task, n))
+                    budget=budget,
+                    catalog_hash=cat, progress=lambda n: p.advance(task, n),
+                    mode=mode, backend=backend)
     return 0
 
 
@@ -93,12 +221,16 @@ def cmd_extract(a):
     labels = getattr(a, "label", None) or []
     aglob = getattr(a, "address_glob", None)
     if addr or labels or aglob:
-        if not cat_db.exists():
+        # Prefer unified AssetIndexDB L0 addresses; fall back to catalog.sqlite if present
+        if idx.db.latest_version_id() is not None:
+            targets = idx.db.bundles_for_addresses(keys=(addr + labels) or None, glob=aglob)
+        elif cat_db.exists():
+            targets = _catalog.bundles_for_addresses(str(cat_db), a.bundles,
+                                                     keys=(addr + labels) or None, glob=aglob)
+        else:
             idx.close()
-            raise SystemExit("hbrip extract --address/--address-glob/--label requires a "
-                             "catalog.sqlite next to --db (run 'hbrip catalog' first)")
-        targets = _catalog.bundles_for_addresses(str(cat_db), a.bundles,
-                                                 keys=(addr + labels) or None, glob=aglob)
+            raise SystemExit("hbrip extract --address/--address-glob/--label requires L0 catalog "
+                             "data in --db (run 'hbrip catalog' or 'hbrip index --game' first)")
     elif a.bundle:
         targets = [str(p) for p in _bundles(a.bundles) if p.name == a.bundle or p.match(a.bundle)]
     elif types or a.path:
@@ -128,23 +260,189 @@ def cmd_extract(a):
 
 def cmd_catalog(a):
     from . import catalog as _catalog
+    from .index_db import AssetIndexDB, stable_installation_id
+    from .sources import (
+        read_steam_build_id,
+        resolve_bundle_sources,
+        select_effective_catalog,
+        write_bundle_sources_report,
+    )
+
+    game_root = pathlib.Path(a.game) if a.game else None
     if a.aa:
         aa = pathlib.Path(a.aa)
-    elif a.game:
-        aa = config.GamePaths.detect(a.game).catalog_dir
+    elif game_root is not None:
+        aa = config.GamePaths.detect(game_root).catalog_dir
+    elif getattr(a, "catalog", None):
+        aa = None
     else:
-        raise SystemExit("hbrip catalog: pass --aa <aa-dir> or --game <install-dir>")
-    cat_bin = aa / "catalog.bin"
-    if not cat_bin.exists():
-        raise SystemExit(f"hbrip catalog: {cat_bin} not found")
-    cat = _catalog.Catalog.read_binary(str(cat_bin))
+        raise SystemExit("hbrip catalog: pass --aa <aa-dir>, --game <install-dir>, or --catalog <file>")
+
+    state, roots = _build_asset_state_and_roots(a, game_root or aa)
+    bid = read_steam_build_id(game_root) if game_root is not None else None
+    try:
+        selection = select_effective_catalog(
+            aa,
+            explicit_catalog=getattr(a, "catalog", None),
+            asset_state=state,
+            cache_roots=roots,
+            build_id=bid,
+        )
+    except FileNotFoundError as exc:
+        raise SystemExit(f"hbrip catalog: {exc}")
+
+    raw_bytes = selection.catalog_path.read_bytes()
+    cat = _catalog.Catalog.read_bytes(raw_bytes)
     out = pathlib.Path(a.out)
-    db = out / ".hbrip" / "catalog.sqlite"
-    db.parent.mkdir(parents=True, exist_ok=True)
-    _catalog.build_catalog_db(cat, str(db), catalog_hash=config.read_catalog_hash(aa))
+    # An opt-in projection can be refused for reasons known as soon as parsing
+    # finishes: a repeated decoded key or an unmeasured catalog. Decide that
+    # before creating the database directory, writing the default manifest or
+    # printing success, so a refused opt-in run leaves no partial output tree.
+    # The writer runs the same predicates again; this is only an earlier gate.
+    if getattr(a, "resource_locations", False) or getattr(a, "bundle_dependencies", False):
+        from . import catalog_locations as _locations
+        reason = _locations.preflight_refusal(cat)
+        if reason is not None:
+            raise SystemExit(f"hbrip catalog: {reason}")
+
+    bundles_dir = (aa / "StandaloneWindows64") if aa is not None else None
+    sound_dir = (config.GamePaths.detect(game_root).sound_dir if game_root is not None else None)
+    resolution = resolve_bundle_sources(
+        cat,
+        bundles_dir=bundles_dir,
+        cache_roots=roots,
+        game_root=game_root,
+        sound_dir=sound_dir,
+        channel=selection.channel,
+        load_local_list=not getattr(a, "no_local_list", False),
+    )
+
+    idx_db = out / ".hbrip" / "asset_index.sqlite"
+    idx_db.parent.mkdir(parents=True, exist_ok=True)
+    inst_id = stable_installation_id(game_root or aa or selection.catalog_path.parent)
+    with AssetIndexDB(idx_db) as db:
+        l0_summary = db.ingest_l0(
+            cat,
+            selection,
+            resolution,
+            installation_id=inst_id,
+            save_snapshot=True,
+            raw_catalog_bytes=raw_bytes,
+        )
+
     mdir = _catalog.write_manifest(cat, out / "catalog")
     naddr = sum(1 for k in cat.resources if isinstance(k, str))
-    print(f"catalog: {naddr} addresses, {len(cat.bundle_locations())} bundles -> {mdir}")
+    stale_note = f" [possibly_stale: {selection.stale_reason}]" if selection.possibly_stale else ""
+    print(
+        f"catalog ({selection.catalog_source}{stale_note}): {naddr} addresses, "
+        f"{len(resolution.bundles)} bundles (v{l0_summary['version_id']}) -> {mdir}"
+    )
+    if getattr(a, "bundle_sources", False):
+        sp = write_bundle_sources_report(selection, resolution, out / "catalog" / "bundle_sources.json")
+        print(
+            f"bundle sources ({resolution.routing_mode}): {resolution.counts_by_availability} "
+            f"discrepancies={len(resolution.discrepancies)} -> {sp}"
+        )
+    if getattr(a, "resource_locations", False):
+        from . import catalog_locations as _locations
+        try:
+            lp = _locations.write_projection(
+                cat, out / "catalog" / "resource_locations.json")
+        except ValueError as e:
+            raise SystemExit(f"hbrip catalog: {e}")
+        print(f"resource locations: {len(cat.resources)} keys -> {lp}")
+    if getattr(a, "bundle_dependencies", False):
+        from . import catalog_dependencies as _dependencies
+        try:
+            dp = _dependencies.write_dependencies(
+                cat, out / "catalog" / "bundle_dependencies.json")
+        except ValueError as e:
+            raise SystemExit(f"hbrip catalog: {e}")
+        print(f"bundle dependencies: {len(cat.resources)} keys -> {dp}")
+    return 0
+
+
+def cmd_browse(a):
+    from .index_db import AssetIndexDB
+
+    with AssetIndexDB(a.db, read_only=True) as db:
+        if a.kind == "addresses":
+            page = db.query_addresses(
+                version_id=a.version_id,
+                prefix=a.prefix,
+                glob=a.glob,
+                type_name=a.type_name,
+                availability=a.availability,
+                after_id=int(a.cursor or 0),
+                limit=a.limit,
+            )
+        elif a.kind == "bundles":
+            page = db.query_bundles(
+                version_id=a.version_id,
+                availability=a.availability,
+                status=a.status,
+                name_glob=a.glob,
+                after_bundle_id=int(a.cursor or 0),
+                limit=a.limit,
+            )
+        elif a.kind == "objects":
+            after_fid, after_pid = 0, None
+            if a.cursor:
+                parts = str(a.cursor).split(":", 1)
+                after_fid = int(parts[0])
+                after_pid = int(parts[1]) if len(parts) > 1 else None
+            page = db.query_objects(
+                bundle_id=a.bundle_id,
+                class_name=a.type_name,
+                container_glob=a.glob,
+                after_file_id=after_fid,
+                after_path_id=after_pid,
+                limit=a.limit,
+            )
+        elif a.kind == "media":
+            page = db.query_media(
+                magic=a.type_name,
+                bank_glob=a.glob,
+                after_id=int(a.cursor or 0),
+                limit=a.limit,
+            )
+        else:
+            raise SystemExit(f"hbrip browse: unknown kind {a.kind!r}")
+
+    if a.json_out:
+        print(json.dumps({
+            "kind": a.kind,
+            "items": page.items,
+            "nextCursor": page.next_cursor,
+            "limit": page.limit,
+        }, ensure_ascii=False, indent=2))
+    else:
+        for item in page.items:
+            print(json.dumps(item, ensure_ascii=False))
+        if page.next_cursor is not None:
+            print(f"# next_cursor={page.next_cursor}")
+    return 0
+
+
+def cmd_diff(a):
+    from .index_db import AssetIndexDB
+    from .version_diff import diff_versions
+
+    with AssetIndexDB(a.db, read_only=True) as db:
+        try:
+            diff = diff_versions(db, a.from_version, a.to_version, include_l1=not a.no_l1)
+        except ValueError as exc:
+            raise SystemExit(f"hbrip diff: {exc}")
+    if a.json_out:
+        print(json.dumps(diff, ensure_ascii=False, indent=2))
+    else:
+        s = diff["summary"]
+        print(
+            f"diff v{a.from_version} -> v{a.to_version}: "
+            f"bundles +{s['bundles_added']} -{s['bundles_removed']} ~{s['bundles_changed']} (={s['bundles_unchanged']}); "
+            f"addresses +{s['addresses_added']} -{s['addresses_removed']} ~{s['addresses_changed']}; "
+            f"deps +{s['dependencies_added']} -{s['dependencies_removed']}"
+        )
     return 0
 
 
@@ -161,7 +459,7 @@ def cmd_gamedata(a):
     return presets.run_preset("gamedata", str(_preset_aa(a)), a.out,
                               base_lang=a.base_lang, resolve_only=a.resolve_only,
                               workers=a.workers, budget=_parse_size(a.memory_budget),
-                              unity_version=a.unity_version)
+                              unity_version=a.unity_version, schema=a.schema)
 
 
 def cmd_translation(a):
@@ -171,7 +469,7 @@ def cmd_translation(a):
                               base_lang=a.base_lang, roots=roots,
                               resolve_only=a.resolve_only, workers=a.workers,
                               budget=_parse_size(a.memory_budget),
-                              unity_version=a.unity_version)
+                              unity_version=a.unity_version, schema=a.schema)
 
 
 def cmd_make_langpack(a):
@@ -179,6 +477,28 @@ def cmd_make_langpack(a):
     build.build_langpack(a.global_dir, a.source_dir, a.target, a.out,
                          ref_lang=a.ref_lang, fallback=a.fallback, base_lang=a.base_lang,
                          do_images=not a.text_only, do_fonts=not a.text_only)
+    return 0
+
+
+def cmd_masterbin_schema(a):
+    """Regenerate the MasterBin schema from an explicit dump.cs.
+
+    The same algorithm as `tools/gen_schema_from_dumpcs.py`, reached through the
+    frozen executable. Both the dump and the destination are explicit, so this
+    command reads no game install and writes no path the caller did not name.
+    """
+    from . import schema as _schema
+    destination = pathlib.Path(a.out)
+    try:
+        document = _schema.build(a.dump)
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        raise SystemExit(f"hbrip masterbin-schema: {e}")
+    try:
+        digest = _schema.write(document, destination)
+    except OSError as e:
+        raise SystemExit(f"hbrip masterbin-schema: cannot write {destination}: {e}")
+    print(f"wrote {destination}: {len(document['classes'])} classes, "
+          f"{len(document['enums'])} enums, sha256 {digest}")
     return 0
 
 
@@ -229,39 +549,42 @@ def _require_tools(categories, vgmstream=None, ffmpeg=None, encode=False):
 
 
 def run_all(game, out, workers=None, memory_budget=None, mesh_format="glb", audio_format="opus"):
-    """All-in-one pipeline: index -> extract -> media with derived defaults."""
-    from . import media
+    """All-in-one pipeline: L0 catalog -> incremental L1 index -> extract -> media."""
+    from . import media, catalog as _catalog
+    from .index_db import AssetIndexDB
+    from .index_engine import build_l0_index
+    from .scheduler import plan_max_bundles, resolve_budget
+
     gp = config.GamePaths.detect(game)
     _require_tools({"audio", "video"}, encode=(audio_format != "wav"))
     out = pathlib.Path(out)
     meta = out / ".hbrip"
     meta.mkdir(parents=True, exist_ok=True)
 
+    index_db = meta / "asset_index.sqlite"
+    catalog_summary = {}
+    cat_bin = gp.catalog_dir / "catalog.bin"
+    if cat_bin.exists():
+        with AssetIndexDB(index_db) as db:
+            l0_summary, cat, _sel, _res = build_l0_index(
+                db,
+                game_root=gp.root,
+                aa_dir=gp.catalog_dir,
+            )
+        _catalog.write_manifest(cat, out / "catalog")
+        naddr = sum(1 for k in cat.resources if isinstance(k, str))
+        catalog_summary = {"addresses": naddr, "bundles": l0_summary["total_bundles"]}
+        print(f"catalog: {naddr} addresses, {catalog_summary['bundles']} bundles")
+    else:
+        print(f"note: {cat_bin} not found; closure falls back to CAB externals")
+
     # --- index ---
-    index_db = meta / "index.sqlite"
-    bundles = [pathlib.Path(p) for p in discover_bundles(gp.catalog_dir)]
+    bundles = [pathlib.Path(p) for p in discover_bundles(gp.catalog_dir, include_windows_cache=True)]
     p, task = _bar(len(bundles), "index")
     with p:
         build_index(bundles, str(index_db), workers=workers, budget=memory_budget,
                     catalog_hash=gp.catalog_hash, progress=lambda n: p.advance(task, n))
 
-    # --- catalog (decode catalog.bin -> sqlite + manifest; drives exact closure) ---
-    from . import catalog as _catalog
-    from .scheduler import plan_max_bundles, resolve_budget
-    catalog_db = meta / "catalog.sqlite"
-    cat_bin = gp.catalog_dir / "catalog.bin"
-    catalog_db_arg = None
-    catalog_summary = {}
-    if cat_bin.exists():
-        cat = _catalog.Catalog.read_binary(str(cat_bin))
-        _catalog.build_catalog_db(cat, str(catalog_db), catalog_hash=gp.catalog_hash)
-        _catalog.write_manifest(cat, out / "catalog")
-        catalog_db_arg = str(catalog_db)
-        naddr = sum(1 for k in cat.resources if isinstance(k, str))
-        catalog_summary = {"addresses": naddr, "bundles": len(cat.bundle_locations())}
-        print(f"catalog: {naddr} addresses, {catalog_summary['bundles']} bundles")
-    else:
-        print(f"note: {cat_bin} not found; closure falls back to CAB externals")
     maxb = plan_max_bundles(resolve_budget(memory_budget))
 
     # --- extract (all types) ---
@@ -273,7 +596,7 @@ def run_all(game, out, workers=None, memory_budget=None, mesh_format="glb", audi
         todo = [str(b) for b in bundles if not led.is_done(str(b))]
         _truncate_skiplog(assets_out, len(todo) == len(bundles))
         args = [(t, str(index_db), str(assets_out), None, None, mesh_format,
-                 catalog_db_arg, maxb) for t in todo]
+                 None, maxb) for t in todo]
         p, task = _bar(len(todo), "extract")
         with p:
             scheduler.run(args, _extract_worker, workers=workers,
@@ -306,18 +629,38 @@ def run_all(game, out, workers=None, memory_budget=None, mesh_format="glb", audi
 
 # Flags that only the older subcommands accept. Seeing one means the invocation
 # was written against that subcommand, not the plain command of the same name.
-_LEGACY_FLAGS = {"--aa", "--game", "--resolve-only", "--unity-version", "--sound",
-                  "--ledger", "--audio-format", "--vgmstream", "--ffmpeg", "--out",
-                  "--keycode"}
+_LEGACY_FLAGS = {"--aa", "--game", "--resolve-only", "--unity-version",
+                  "--sound", "--ledger", "--audio-format", "--vgmstream", "--ffmpeg",
+                  "--out", "--keycode"}
 
 
 def _legacy_flags(argv):
     return any(a in _LEGACY_FLAGS or a.startswith("--keycode") for a in argv)
 
 
+def _add_source_args(parser):
+    parser.add_argument("--catalog", help="explicit catalog.bin path (overrides remote/installed selection)")
+    parser.add_argument("--asset-hash", dest="asset_hash", help="effective localAssetHash (e.g. from Runtime Host)")
+    parser.add_argument("--asset-version", dest="asset_version", help="effective localAssetVersion")
+    parser.add_argument("--channel", default="global", help="release channel namespace (default: global)")
+    parser.add_argument("--remote-catalog-dir", dest="remote_catalog_dir", action="append",
+                        help="remote catalog cache dir (com.unity.addressables); repeatable")
+    parser.add_argument("--cache-dir", dest="cache_dir", action="append",
+                        help="Unity download cache dir (<BundleName>/<Hash>/__data); repeatable")
+    parser.add_argument("--fetched-cache-dir", dest="fetched_cache_dir",
+                        help="hbrip CDN-fetched bundle cache dir")
+    parser.add_argument("--no-auto-cache", dest="no_auto_cache", action="store_true",
+                        help="disable Windows LocalLow cache auto-detection")
+    parser.add_argument("--read-playerprefs", dest="read_playerprefs", action="store_true",
+                        help="explicitly read Windows Unity PlayerPrefs for localAssetHash/version")
+    parser.add_argument("--no-local-list", dest="no_local_list", action="store_true",
+                        help="skip decrypting resources.assets local_assets_list.json")
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    subs = {"index", "extract", "audio", "media", "catalog", "gamedata", "translation", "make-langpack"}
+    subs = {"index", "extract", "audio", "media", "catalog", "gamedata", "translation",
+            "make-langpack", "masterbin-schema", "browse", "diff"}
     from . import simple
     if not argv or argv[0] in ("-h", "--help"):
         print(simple.overview())
@@ -347,17 +690,66 @@ def main(argv=None):
 
     ap = argparse.ArgumentParser(prog="hbrip")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    pi = sub.add_parser("index")
-    pi.add_argument("--bundles", required=True)
+
+    pi = sub.add_parser("index", help="build/update layered L0/L1/media asset index")
+    pi.add_argument("--bundles")
+    pi.add_argument("--game")
+    pi.add_argument("--aa")
     pi.add_argument("--db", required=True)
+    pi.add_argument("--mode", choices=["background", "balanced", "performance"], default="balanced")
+    pi.add_argument("--backend", choices=["auto", "rust", "unitypy"], default="auto")
+    pi.add_argument("--on-demand", dest="on_demand", action="append",
+                    help="prioritize L1 scan for specific catalog bundle filename(s)")
+    pi.add_argument("--limit", type=int, help="limit number of L1 bundles scanned in this invocation")
+    pi.add_argument("--l0-only", dest="l0_only", action="store_true", help="ingest L0 catalog/sources only")
+    pi.add_argument("--media", action="store_true", help="also index Sound/ CRIWARE media files")
+    pi.add_argument("--status", action="store_true", help="print index coverage/status and exit")
+    pi.add_argument("--gc", action="store_true", help="prune unreachable bundles not referenced by any version")
     pi.add_argument("--workers", type=int)
     pi.add_argument("--memory-budget", dest="memory_budget")
+    pi.add_argument("--json", dest="json_out", action="store_true")
+    _add_source_args(pi)
     pi.set_defaults(fn=cmd_index)
-    pc = sub.add_parser("catalog")
+
+    pc = sub.add_parser("catalog", help="select effective catalog, ingest L0 index, and emit manifests")
     pc.add_argument("--game")
     pc.add_argument("--aa")
     pc.add_argument("--out", required=True)
+    _add_source_args(pc)
+    pc.add_argument("--bundle-sources", dest="bundle_sources", action="store_true",
+                    help="also write catalog/bundle_sources.json (availability and local_assets_list discrepancies)")
+    pc.add_argument("--resource-locations", dest="resource_locations",
+                    action="store_true",
+                    help="also write catalog/resource_locations.json (versioned "
+                         "key -> provider/type/owner projection)")
+    pc.add_argument("--bundle-dependencies", dest="bundle_dependencies",
+                    action="store_true",
+                    help="also write catalog/bundle_dependencies.json (versioned "
+                         "per-location declared dependency edges)")
     pc.set_defaults(fn=cmd_catalog)
+
+    pb = sub.add_parser("browse", help="keyset-paginated L0/L1/media query over asset_index.sqlite")
+    pb.add_argument("--db", required=True)
+    pb.add_argument("--kind", choices=["addresses", "bundles", "objects", "media"], default="addresses")
+    pb.add_argument("--version-id", dest="version_id", type=int)
+    pb.add_argument("--prefix")
+    pb.add_argument("--glob")
+    pb.add_argument("--type", dest="type_name")
+    pb.add_argument("--availability")
+    pb.add_argument("--status")
+    pb.add_argument("--bundle-id", dest="bundle_id", type=int)
+    pb.add_argument("--cursor")
+    pb.add_argument("--limit", type=int, default=50)
+    pb.add_argument("--json", dest="json_out", action="store_true")
+    pb.set_defaults(fn=cmd_browse)
+
+    pd = sub.add_parser("diff", help="compare two indexed catalog versions (L0 + optional L1)")
+    pd.add_argument("--db", required=True)
+    pd.add_argument("--from", dest="from_version", type=int, required=True)
+    pd.add_argument("--to", dest="to_version", type=int, required=True)
+    pd.add_argument("--no-l1", dest="no_l1", action="store_true")
+    pd.add_argument("--json", dest="json_out", action="store_true")
+    pd.set_defaults(fn=cmd_diff)
 
     def _add_preset_args(pp):
         pp.add_argument("--game")
@@ -368,6 +760,9 @@ def main(argv=None):
         pp.add_argument("--workers", type=int)
         pp.add_argument("--memory-budget", dest="memory_budget")
         pp.add_argument("--unity-version", dest="unity_version")
+        pp.add_argument("--schema", dest="schema",
+                        help="MasterBin schema JSON for this run; the file is read, "
+                             "not copied over the schema shipped with hbrip")
 
     pg = sub.add_parser("gamedata")
     _add_preset_args(pg)
@@ -387,6 +782,13 @@ def main(argv=None):
     pl.add_argument("--base-lang", dest="base_lang", default="ja")
     pl.add_argument("--text-only", dest="text_only", action="store_true")
     pl.set_defaults(fn=cmd_make_langpack)
+    ps = sub.add_parser("masterbin-schema",
+                        help="regenerate the MasterBin schema from an explicit dump.cs")
+    ps.add_argument("--dump", required=True,
+                    help="Il2CppDumper dump.cs to read; never executed")
+    ps.add_argument("--out", required=True,
+                    help="schema JSON to write; kept unchanged if the dump is refused")
+    ps.set_defaults(fn=cmd_masterbin_schema)
     pe = sub.add_parser("extract")
     for n in ("--bundles", "--db", "--out", "--ledger"):
         pe.add_argument(n, required=True)

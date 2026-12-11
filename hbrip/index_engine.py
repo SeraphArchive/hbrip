@@ -1,0 +1,498 @@
+"""Layered L0/L1 incremental indexing engine (02 §3, §4, §6, §7).
+
+Orchestrates:
+* L0 ingestion (effective catalog selection, bundle source discovery,
+  ``local_assets_list.json`` verification, version/snapshot commit).
+* L1 scanning via either the Rust UnityFS/SerializedFile metadata reader
+  (``backend="rust"`` or ``"auto"``) or UnityPy (``backend="unitypy"``), with
+  explicit ``unsupported`` fallback from Rust to UnityPy.
+* Pre/post file identity verification (size + mtime_ns) around every bundle read
+  so concurrent writes by Steam or a running game are detected and never
+  committed as corrupted metadata.
+* Single-writer atomic SQLite commits, pause/cancel at bundle/batch boundaries,
+  priority scheduling (user browse > explicit task > background prescan), and
+  progress reporting without fake percentages.
+"""
+from __future__ import annotations
+
+import concurrent.futures as cf
+import pathlib
+import re
+import threading
+import time
+from typing import Callable, Iterable, Sequence
+
+from . import config  # noqa: F401  (sets fallback Unity version)
+from .catalog import Catalog
+from .index_db import (
+    AssetIndexDB,
+    BUNDLE_STATUS_INDEXED,
+    BUNDLE_STATUS_PENDING,
+    BUNDLE_STATUS_STALE,
+    BundleL1Scan,
+    L1_PARSER_REVISION,
+    SerializedFileScan,
+    stable_installation_id,
+)
+from .scheduler import (
+    IndexProgress,
+    MODE_BALANCED,
+    PRIORITY_BACKGROUND_PRESCAN,
+    PRIORITY_EXPLICIT_TASK,
+    PRIORITY_USER_BROWSE,
+    RUST_META_PER_WORKER,
+    current_rss_bytes,
+    plan_workers,
+    resolve_budget,
+)
+from .sources import (
+    AssetState,
+    CacheRoots,
+    discover_cache_roots,
+    read_steam_build_id,
+    resolve_bundle_sources,
+    select_effective_catalog,
+)
+
+_CAB_RE = re.compile(r"CAB-[0-9a-fA-F]+")
+
+
+def _file_stamp(path: pathlib.Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return st.st_size, st.st_mtime_ns
+    except OSError:
+        return None
+
+
+def scan_bundle_unitypy(path: str | pathlib.Path) -> BundleL1Scan:
+    """Extract normalized L1 metadata for one bundle using UnityPy."""
+    import UnityPy
+
+    p = pathlib.Path(path)
+    env = UnityPy.load(str(p))
+
+    sf_objects: dict[str, list[tuple[int, int, int, int]]] = {}
+    sf_meta: dict[str, tuple[int | None, str | None, int | None]] = {}
+    sf_exts: dict[str, list[tuple[int, str | None, str | None, str | None]]] = {}
+    sf_containers: dict[str, list[tuple[str, int, int]]] = {}
+    sf_types: dict[str, dict[int, str]] = {}
+
+    # Walk SerializedFiles first so even empty CABs and all externals are captured
+    from UnityPy.files.SerializedFile import SerializedFile as _UnitySerializedFile
+
+    def _visit_file(fobj) -> None:
+        if hasattr(fobj, "files") and isinstance(fobj.files, dict):
+            for child in fobj.files.values():
+                _visit_file(child)
+        if isinstance(fobj, _UnitySerializedFile):
+            name = getattr(fobj, "name", None) or p.name
+            hdr = getattr(fobj, "header", None)
+            fmt_ver = getattr(hdr, "version", None)
+            u_ver = getattr(fobj, "unity_version", None)
+            plat = getattr(fobj, "target_platform", None)
+            plat_int = int(plat.value) if hasattr(plat, "value") else (int(plat) if isinstance(plat, int) else None)
+            sf_meta.setdefault(name, (fmt_ver, u_ver, plat_int))
+            sf_objects.setdefault(name, [])
+            sf_containers.setdefault(name, [])
+            sf_types.setdefault(name, {})
+            if name not in sf_exts:
+                exts = []
+                for idx, ext in enumerate(getattr(fobj, "externals", []) or [], 1):
+                    epath = getattr(ext, "path", None) or getattr(ext, "name", None) or ""
+                    m = _CAB_RE.search(epath)
+                    cab = m.group(0) if m else None
+                    guid_raw = getattr(ext, "guid", None)
+                    guid = guid_raw.hex() if isinstance(guid_raw, (bytes, bytearray)) else (str(guid_raw) if guid_raw else None)
+                    exts.append((idx, cab, epath or None, guid))
+                sf_exts[name] = exts
+
+    for top in env.files.values():
+        _visit_file(top)
+
+    for obj in env.objects:
+        sf = obj.assets_file
+        sf_name = getattr(sf, "name", None) if sf is not None else p.name
+        if sf_name not in sf_meta:
+            hdr = getattr(sf, "header", None) if sf is not None else None
+            sf_meta[sf_name] = (
+                getattr(hdr, "version", None),
+                getattr(sf, "unity_version", None) if sf is not None else None,
+                None,
+            )
+            sf_objects.setdefault(sf_name, [])
+            sf_exts.setdefault(sf_name, [])
+            sf_containers.setdefault(sf_name, [])
+            sf_types.setdefault(sf_name, {})
+
+        cid = int(obj.type.value) if hasattr(obj.type, "value") else int(getattr(obj, "type_id", 0))
+        tname = obj.type.name if hasattr(obj.type, "name") else f"ClassID_{cid}"
+        sf_types[sf_name][cid] = tname
+        byte_off = int(getattr(obj, "byte_start", 0) or 0)
+        byte_sz = int(getattr(obj, "byte_size", 0) or 0)
+        sf_objects[sf_name].append((int(obj.path_id), cid, byte_off, byte_sz))
+
+        if tname == "AssetBundle":
+            try:
+                tt = obj.read_typetree()
+                for entry in tt.get("m_Container", []) or []:
+                    if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+                        continue
+                    cpath = entry[0]
+                    info = entry[1] if isinstance(entry[1], dict) else {}
+                    asset_pptr = info.get("asset") or {}
+                    if isinstance(asset_pptr, dict) and "m_PathID" in asset_pptr:
+                        fref = int(asset_pptr.get("m_FileID", 0) or 0)
+                        pid = int(asset_pptr["m_PathID"])
+                        if cpath:
+                            sf_containers[sf_name].append((str(cpath), fref, pid))
+            except Exception:
+                pass
+
+    scans = []
+    for name in sorted(sf_meta):
+        fmt_ver, u_ver, plat = sf_meta[name]
+        scans.append(
+            SerializedFileScan(
+                internal_name=name,
+                format_version=fmt_ver,
+                unity_version=u_ver,
+                target_platform=plat,
+                objects=tuple(sf_objects.get(name, ())),
+                external_refs=tuple(sf_exts.get(name, ())),
+                containers=tuple(sf_containers.get(name, ())),
+                type_names=sf_types.get(name, {}),
+            )
+        )
+    return BundleL1Scan(
+        serialized_files=tuple(scans),
+        backend="unitypy",
+        parser_revision=L1_PARSER_REVISION,
+    )
+
+
+def _scan_worker_unitypy(task: tuple[int, str, int | None]):
+    """Picklable worker for ProcessPoolExecutor.
+
+    Performs pre/post file identity checks around parsing so concurrent mutations
+    by Steam or the game are flagged as ``file_changed`` instead of committing
+    inconsistent metadata.
+    """
+    bundle_id, abs_path, local_file_id = task
+    p = pathlib.Path(abs_path)
+    before = _file_stamp(p)
+    if before is None:
+        return (bundle_id, local_file_id, abs_path, None, "file_missing", f"file not found: {abs_path}", 0)
+    try:
+        scan = scan_bundle_unitypy(p)
+    except Exception as exc:  # noqa: BLE001
+        return (bundle_id, local_file_id, abs_path, None, type(exc).__name__, str(exc), before[0])
+    after = _file_stamp(p)
+    if after != before:
+        return (
+            bundle_id,
+            local_file_id,
+            abs_path,
+            None,
+            "file_changed",
+            f"file mutated during scan: before={before} after={after}",
+            before[0],
+        )
+    return (bundle_id, local_file_id, abs_path, scan, None, None, before[0])
+
+
+def build_l0_index(
+    db: AssetIndexDB,
+    *,
+    game_root: str | pathlib.Path | None = None,
+    aa_dir: str | pathlib.Path | None = None,
+    explicit_catalog: str | pathlib.Path | None = None,
+    asset_state: AssetState | None = None,
+    cache_roots: CacheRoots | None = None,
+    auto_detect_windows: bool = True,
+    load_local_list: bool = True,
+    save_snapshot: bool = True,
+) -> tuple[dict, Catalog, object, object]:
+    """Run full L0 indexing (catalog selection -> parse -> source resolution -> DB commit).
+
+    Returns ``(ingest_summary, catalog, selection, resolution)``.
+    """
+    if aa_dir is None and game_root is not None:
+        aa_dir = config.GamePaths.detect(game_root).catalog_dir
+    if game_root is None and aa_dir is not None:
+        # Derive game root if aa_dir is .../HeavenBurnsRed_Data/StreamingAssets/aa
+        ap = pathlib.Path(aa_dir)
+        if ap.name.lower() == "aa" and ap.parent.name.lower() == "streamingassets":
+            cand = ap.parent.parent.parent
+            if (cand / "HeavenBurnsRed_Data").is_dir():
+                game_root = cand
+
+    roots = cache_roots
+    if roots is None:
+        roots = discover_cache_roots(
+            game_root or aa_dir,
+            auto_detect_windows=auto_detect_windows,
+        )
+    build_id = (asset_state.build_id if asset_state else None) or (
+        read_steam_build_id(game_root) if game_root is not None else None
+    )
+    selection = select_effective_catalog(
+        aa_dir,
+        explicit_catalog=explicit_catalog,
+        asset_state=asset_state,
+        cache_roots=roots,
+        build_id=build_id,
+    )
+    raw_bytes = selection.catalog_path.read_bytes()
+    cat = Catalog.read_bytes(raw_bytes)
+    bundles_dir = pathlib.Path(aa_dir) / "StandaloneWindows64" if aa_dir is not None else None
+    sound_dir = (
+        pathlib.Path(game_root) / "HeavenBurnsRed_Data" / "StreamingAssets" / "Sound"
+        if game_root is not None
+        else None
+    )
+    resolution = resolve_bundle_sources(
+        cat,
+        bundles_dir=bundles_dir,
+        cache_roots=roots,
+        game_root=game_root,
+        sound_dir=sound_dir,
+        channel=selection.channel,
+        load_local_list=load_local_list,
+    )
+    inst_id = stable_installation_id(game_root or aa_dir or selection.catalog_path.parent)
+    summary = db.ingest_l0(
+        cat,
+        selection,
+        resolution,
+        installation_id=inst_id,
+        save_snapshot=save_snapshot,
+        raw_catalog_bytes=raw_bytes,
+    )
+    return summary, cat, selection, resolution
+
+
+def scan_l1_bundles(
+    db: AssetIndexDB,
+    *,
+    version_id: int | None = None,
+    bundle_ids: Sequence[int] | None = None,
+    backend: str = "auto",
+    mode: str = MODE_BALANCED,
+    workers: int | None = None,
+    budget: int | None = None,
+    include_failed: bool = False,
+    limit: int | None = None,
+    priority: int = PRIORITY_EXPLICIT_TASK,
+    cancel_event: threading.Event | None = None,
+    pause_event: threading.Event | None = None,
+    on_progress: Callable[[IndexProgress], None] | None = None,
+    rust_bin: str | pathlib.Path | None = None,
+) -> IndexProgress:
+    """Scan pending/stale local bundles into L1 tables with single-writer commits.
+
+    ``backend`` choices:
+    * ``"auto"``: use Rust metadata reader if binary is available, falling back
+      to UnityPy per-bundle on ``unsupported`` errors.
+    * ``"rust"``: require Rust metadata reader (still falls back to UnityPy on
+      explicit ``unsupported`` format errors).
+    * ``"unitypy"``: always use UnityPy workers.
+    """
+    t0 = time.perf_counter()
+    vid = version_id if version_id is not None else db.latest_version_id()
+    todo = db.pending_local_bundles(
+        version_id=vid,
+        bundle_ids=bundle_ids,
+        include_failed=include_failed,
+        limit=limit,
+    )
+    prog = IndexProgress(
+        stage=f"L1:{priority}",
+        pending=len(todo),
+        total=len(todo),
+    )
+    if not todo:
+        prog.elapsed_sec = time.perf_counter() - t0
+        if on_progress:
+            on_progress(prog)
+        return prog
+
+    use_rust = False
+    rust_client = None
+    if backend in ("auto", "rust"):
+        from . import rust_meta
+
+        exe = rust_meta.find_meta_binary(rust_bin)
+        if exe is not None:
+            use_rust = True
+            rust_client = rust_meta.RustMetaPool(
+                exe,
+                workers=plan_workers(
+                    free_bytes=resolve_budget(budget, mode=mode),
+                    per_worker=RUST_META_PER_WORKER,
+                    override=workers,
+                    mode=mode,
+                    current_rss=current_rss_bytes(),
+                ),
+            )
+        elif backend == "rust":
+            raise RuntimeError(
+                "Rust metadata reader binary (hbr-unity-meta) not found; "
+                "build rust/ with 'cargo build --release' or pass --backend unitypy"
+            )
+
+    def _handle_result(
+        bid: int,
+        lf_id: int | None,
+        abs_path: str,
+        scan: BundleL1Scan | None,
+        err_code: str | None,
+        err_msg: str | None,
+        nbytes: int,
+    ) -> None:
+        prog.bytes_read += nbytes
+        prog.pending = max(0, prog.pending - 1)
+        if err_code is None and scan is not None:
+            db.commit_l1_scan(bid, scan, local_file_id=lf_id)
+            prog.scanned += 1
+        elif err_code == "file_changed":
+            # File was updated mid-read by Steam/game: leave pending for retry
+            with db.con:
+                db.con.execute(
+                    "UPDATE bundle SET status = ? WHERE id = ?",
+                    (BUNDLE_STATUS_STALE, bid),
+                )
+            prog.skipped += 1
+        else:
+            db.record_bundle_failure(
+                bid,
+                stage="L1",
+                error_code=err_code or "scan_error",
+                message=err_msg or "unknown L1 scan failure",
+                mark_load_failed=(err_code != "file_missing"),
+                version_id=vid,
+            )
+            prog.failed += 1
+        prog.elapsed_sec = time.perf_counter() - t0
+        if on_progress:
+            on_progress(prog)
+
+    try:
+        if use_rust and rust_client is not None:
+            with rust_client:
+                tasks = [(int(r["bundle_id"]), r["abs_path"], int(r["local_file_id"])) for r in todo]
+                # Batch in chunks so pause/cancel take effect promptly at batch boundaries
+                chunk_size = max(16, rust_client.workers * 8)
+                for off in range(0, len(tasks), chunk_size):
+                    if (cancel_event and cancel_event.is_set()) or (pause_event and pause_event.is_set()):
+                        break
+                    chunk = tasks[off:off + chunk_size]
+                    stamps = {bid: _file_stamp(pathlib.Path(ap)) for bid, ap, _ in chunk}
+                    for bid, ap, lf_id in chunk:
+                        db.mark_bundle_indexing(bid)
+                    results = rust_client.scan_batch([ap for _, ap, _ in chunk])
+                    for (bid, ap, lf_id), rres in zip(chunk, results):
+                        before = stamps.get(bid)
+                        nbytes = before[0] if before else 0
+                        after = _file_stamp(pathlib.Path(ap))
+                        if before is None:
+                            _handle_result(bid, lf_id, ap, None, "file_missing", f"file not found: {ap}", 0)
+                            continue
+                        if after != before:
+                            _handle_result(bid, lf_id, ap, None, "file_changed", "file mutated during Rust scan", nbytes)
+                            continue
+                        if rres.status == "ok" and rres.scan is not None:
+                            _handle_result(bid, lf_id, ap, rres.scan, None, None, nbytes)
+                        elif rres.status == "unsupported":
+                            # Explicit fallback to UnityPy on unsupported format variant (02 §6)
+                            _, _, _, up_scan, up_code, up_msg, up_bytes = _scan_worker_unitypy((bid, ap, lf_id))
+                            _handle_result(bid, lf_id, ap, up_scan, up_code, up_msg, up_bytes)
+                        else:
+                            _handle_result(bid, lf_id, ap, None, rres.error_code or "rust_error", rres.message, nbytes)
+            return prog
+
+        # UnityPy backend (serial or bounded ProcessPoolExecutor)
+        n_workers = plan_workers(
+            free_bytes=resolve_budget(budget, mode=mode),
+            override=workers,
+            mode=mode,
+            current_rss=current_rss_bytes(),
+        )
+        tasks = [(int(r["bundle_id"]), r["abs_path"], int(r["local_file_id"])) for r in todo]
+        if n_workers <= 1 or len(tasks) <= 1:
+            for t in tasks:
+                if (cancel_event and cancel_event.is_set()) or (pause_event and pause_event.is_set()):
+                    break
+                db.mark_bundle_indexing(t[0])
+                bid, lf_id, ap, scan, ec, em, nb = _scan_worker_unitypy(t)
+                _handle_result(bid, lf_id, ap, scan, ec, em, nb)
+        else:
+            max_inflight = max(n_workers, n_workers * 2)
+            it = iter(tasks)
+            with cf.ProcessPoolExecutor(max_workers=n_workers) as ex:
+                inflight: set[cf.Future] = set()
+                exhausted = False
+
+                def _refill() -> None:
+                    nonlocal exhausted
+                    while not exhausted and len(inflight) < max_inflight:
+                        if (cancel_event and cancel_event.is_set()) or (pause_event and pause_event.is_set()):
+                            exhausted = True
+                            break
+                        try:
+                            item = next(it)
+                        except StopIteration:
+                            exhausted = True
+                            break
+                        db.mark_bundle_indexing(item[0])
+                        inflight.add(ex.submit(_scan_worker_unitypy, item))
+
+                _refill()
+                while inflight:
+                    done, inflight = cf.wait(inflight, return_when=cf.FIRST_COMPLETED)
+                    for fut in done:
+                        bid, lf_id, ap, scan, ec, em, nb = fut.result()
+                        _handle_result(bid, lf_id, ap, scan, ec, em, nb)
+                    if not ((cancel_event and cancel_event.is_set()) or (pause_event and pause_event.is_set())):
+                        _refill()
+    finally:
+        # Ensure any unconsumed 'indexing' rows return cleanly to 'pending' on pause/cancel
+        db.recover_interrupted_indexing()
+        prog.elapsed_sec = time.perf_counter() - t0
+    return prog
+
+
+def ensure_l1_for_bundles(
+    db: AssetIndexDB,
+    bundle_files: Iterable[str],
+    *,
+    version_id: int | None = None,
+    backend: str = "auto",
+    rust_bin: str | pathlib.Path | None = None,
+) -> IndexProgress:
+    """On-demand high-priority L1 scan for specific catalog bundle filenames (02 §3, §7)."""
+    vid = version_id if version_id is not None else db.latest_version_id()
+    names = list(dict.fromkeys(bundle_files))
+    if not names or vid is None:
+        return IndexProgress(stage="L1:on_demand", total=0)
+    qs = ",".join("?" * len(names))
+    rows = db.con.execute(
+        f"""
+        SELECT vb.bundle_id
+        FROM version_bundle vb
+        JOIN bundle b ON b.id = vb.bundle_id
+        WHERE vb.version_id = ? AND vb.bundle_file IN ({qs})
+          AND b.status != ?
+        """,
+        [vid, *names, BUNDLE_STATUS_INDEXED],
+    ).fetchall()
+    bids = [int(r["bundle_id"]) for r in rows]
+    return scan_l1_bundles(
+        db,
+        version_id=vid,
+        bundle_ids=bids,
+        backend=backend,
+        workers=1 if len(bids) <= 2 else None,
+        priority=PRIORITY_USER_BROWSE,
+        rust_bin=rust_bin,
+    )

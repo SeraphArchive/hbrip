@@ -1,104 +1,151 @@
-from hbrip.index import build_index, Index
-import hbrip.index as index
+"""Tests for the unified hbrip.index facade over AssetIndexDB."""
+from __future__ import annotations
 
+import pathlib
+import pytest
 
-def test_index_catalogs_and_resolves(samples, tmp_path):
-    db = tmp_path / "idx.sqlite"
-    bundles = sorted((samples / "bsmp").glob("*.bundle"))
-    build_index(bundles, db)
-    idx = Index(db)
-    rows = idx.all_assets()
-    assert any(a.asset_path.startswith("Assets/Lua/Story/AC34") for a in rows)
-    cab = idx.cab_for_bundle(str(samples / "bsmp" / "3a243791ab55618a9772c243885583fb.bundle"))
-    assert idx.resolve_cab(cab).endswith("3a243791ab55618a9772c243885583fb.bundle")
-    idx.close()
+from hbrip.index import Index, build_index
+from hbrip.index_db import (
+    AssetIndexDB,
+    BUNDLE_STATUS_FAILED,
+    BUNDLE_STATUS_INDEXED,
+    BundleL1Scan,
+    STANDARD_UNITY_CLASS_IDS,
+    SerializedFileScan,
+    stable_installation_id,
+)
+import hbrip.index_engine as index_engine
 
 
 def _bsmp(samples):
     return sorted((samples / "bsmp").glob("*.bundle"))
 
 
+def test_index_catalogs_and_resolves(samples, tmp_path):
+    db = tmp_path / "idx.sqlite"
+    bundles = _bsmp(samples)
+    build_index(bundles, db)
+    idx = Index(db)
+    try:
+        page = idx.query_objects(container_glob="Assets/Lua/Story/AC34*", limit=10)
+        assert len(page.items) >= 1
+        cab = idx.cab_for_bundle(str(samples / "bsmp" / "3a243791ab55618a9772c243885583fb.bundle"))
+        assert idx.resolve_cab(cab).endswith("3a243791ab55618a9772c243885583fb.bundle")
+    finally:
+        idx.close()
+
+
 def test_resume_skips_done(samples, tmp_path, monkeypatch):
     db = tmp_path / "i.sqlite"
     bundles = _bsmp(samples)
-    build_index(bundles, db, catalog_hash="v1")
+    build_index(bundles, db, catalog_hash="v1", backend="unitypy", workers=1)
     calls = []
-    orig = index._scan_one
-    monkeypatch.setattr(index, "_scan_one", lambda p: (calls.append(p), orig(p))[1])
-    build_index(bundles, db, workers=1, catalog_hash="v1")  # workers=1: spy can't observe child-process calls (inert here, todo is empty)
-    assert calls == []  # everything already in done_bundle
-
-
-def test_stale_hash_rebuilds(samples, tmp_path, monkeypatch):
-    db = tmp_path / "i.sqlite"
-    bundles = _bsmp(samples)
-    build_index(bundles, db, catalog_hash="v1")
-    calls = []
-    orig = index._scan_one
-    monkeypatch.setattr(index, "_scan_one", lambda p: (calls.append(p), orig(p))[1])
-    build_index(bundles, db, workers=1, catalog_hash="v2")  # workers=1: the _scan_one spy can't observe child-process calls
-    assert len(calls) == len(bundles)  # cleared + rebuilt
+    orig = index_engine.scan_bundle_unitypy
+    monkeypatch.setattr(index_engine, "scan_bundle_unitypy", lambda p: (calls.append(p), orig(p))[1])
+    build_index(bundles, db, workers=1, catalog_hash="v1", backend="unitypy")
+    assert calls == []
 
 
 def test_parallel_matches_serial(samples, tmp_path):
     bundles = _bsmp(samples)
     if len(bundles) < 2:
-        import pytest
         pytest.skip("need >=2 sample bundles")
     d1, d2 = tmp_path / "s.sqlite", tmp_path / "p.sqlite"
-    build_index(bundles, d1, workers=1, catalog_hash="v")
-    build_index(bundles, d2, workers=4, catalog_hash="v")
+    build_index(bundles, d1, workers=1, catalog_hash="v", backend="unitypy")
+    build_index(bundles, d2, workers=4, catalog_hash="v", backend="unitypy")
 
     def rows(db):
-        i = Index(db)
-        r = sorted((a.cab, a.asset_path, a.type, a.path_id) for a in i.all_assets())
-        i.close()
-        return r
+        with AssetIndexDB(db, read_only=True) as d:
+            return sorted(
+                d.con.execute(
+                    "SELECT sf.internal_name, o.path_id, o.class_id "
+                    "FROM object o JOIN serialized_file sf ON sf.id = o.file_id"
+                ).fetchall()
+            )
 
     assert rows(d1) == rows(d2)
 
 
-def test_corrupt_bundle_does_not_abort(samples, tmp_path, monkeypatch):
-    import pathlib as _pl
+def test_corrupt_bundle_recorded_as_failed_not_indexed(samples, tmp_path, monkeypatch):
     bundles = _bsmp(samples)
     if len(bundles) < 2:
-        import pytest; pytest.skip("need >=2 sample bundles")
+        pytest.skip("need >=2 sample bundles")
     bad = bundles[0]
-    real = index._scan_one
+    real = index_engine.scan_bundle_unitypy
+
     def flaky(p):
-        if _pl.Path(p) == _pl.Path(bad):
+        if pathlib.Path(p) == pathlib.Path(bad):
             raise ValueError("corrupt-bundle-xyz")
         return real(p)
-    monkeypatch.setattr(index, "_scan_one", flaky)
+
+    monkeypatch.setattr(index_engine, "scan_bundle_unitypy", flaky)
     db = tmp_path / "i.sqlite"
-    build_index(bundles, db, workers=1, catalog_hash="v")  # serial so the spy is in-process
-    idx = Index(db)
-    try:
-        done = {r[0] for r in idx.con.execute("SELECT bundle FROM done_bundle")}
-        assert str(bad) in done                      # bad bundle marked done -> resume won't re-hit
-        assert any(a.bundle != str(bad) for a in idx.all_assets())  # other bundles still indexed
-    finally:
-        idx.close()
-    log = _pl.Path(str(db) + ".skipped.log")
-    assert log.exists() and "corrupt-bundle-xyz" in log.read_text(encoding="utf-8")
+    build_index(bundles, db, workers=1, catalog_hash="v", backend="unitypy")
+    with AssetIndexDB(db, read_only=True) as d:
+        statuses = {
+            r["abs_path"]: r["status"]
+            for r in d.con.execute(
+                "SELECT lf.abs_path, b.status FROM bundle b JOIN local_file lf ON lf.bundle_id = b.id"
+            ).fetchall()
+        }
+        assert statuses[str(bad)] == BUNDLE_STATUS_FAILED
+        assert any(s == BUNDLE_STATUS_INDEXED for p, s in statuses.items() if p != str(bad))
+        err = d.con.execute("SELECT message FROM index_error").fetchone()
+        assert err is not None and "corrupt-bundle-xyz" in err["message"]
 
 
 def test_index_bundles_for_paths(tmp_path):
-    import sqlite3
-    from hbrip.index import Index
     db = tmp_path / "index.sqlite"
-    con = sqlite3.connect(str(db))
-    con.execute("CREATE TABLE asset(bundle TEXT, cab TEXT, asset_path TEXT, type TEXT, path_id INTEGER)")
-    con.executemany("INSERT INTO asset VALUES(?,?,?,?,?)", [
-        ("sw/a.bundle", "CAB-1", "Assets/Lua/Foundation/core.bytes", "TextAsset", 1),
-        ("sw/a.bundle", "CAB-1", "Assets/Lua/Localize/LuaToLocaLizeBin/ko/x_ko.bytes", "TextAsset", 2),
-        ("sw/b.bundle", "CAB-2", "Assets/Excel/MasterBin/MasterWeapon.bytes", "TextAsset", 3),
-    ])
-    con.commit(); con.close()
+    sw = tmp_path / "sw"
+    sw.mkdir()
+    fa = sw / "a.bundle"
+    fb = sw / "b.bundle"
+    fa.write_bytes(b"a")
+    fb.write_bytes(b"b")
+    with AssetIndexDB(db) as adb:
+        inst = stable_installation_id(sw)
+        bid_a, _ = adb.register_standalone_bundle(fa, installation_id=inst)
+        bid_b, _ = adb.register_standalone_bundle(fb, installation_id=inst)
+        ta = STANDARD_UNITY_CLASS_IDS["TextAsset"]
+        adb.commit_l1_scan(
+            bid_a,
+            BundleL1Scan(
+                serialized_files=(
+                    SerializedFileScan(
+                        internal_name="CAB-1",
+                        format_version=22,
+                        unity_version="0.0.0",
+                        target_platform=19,
+                        objects=((1, ta, 0, 10), (2, ta, 10, 10)),
+                        external_refs=(),
+                        containers=(
+                            ("Assets/Lua/Foundation/core.bytes", 0, 1),
+                            ("Assets/Lua/Localize/LuaToLocaLizeBin/ko/x_ko.bytes", 0, 2),
+                        ),
+                    ),
+                )
+            ),
+        )
+        adb.commit_l1_scan(
+            bid_b,
+            BundleL1Scan(
+                serialized_files=(
+                    SerializedFileScan(
+                        internal_name="CAB-2",
+                        format_version=22,
+                        unity_version="0.0.0",
+                        target_platform=19,
+                        objects=((3, ta, 0, 10),),
+                        external_refs=(),
+                        containers=(("Assets/Excel/MasterBin/MasterWeapon.bytes", 0, 3),),
+                    ),
+                )
+            ),
+        )
     idx = Index(str(db))
     rules = [("assets/lua/*.bytes", ("assets/lua/localize/*",)),
              ("assets/excel/masterbin/*.bytes", ())]
     targets, bundles = idx.bundles_for_paths(rules)
     idx.close()
     assert targets == {"Assets/Lua/Foundation/core.bytes", "Assets/Excel/MasterBin/MasterWeapon.bytes"}
-    assert sorted(bundles) == ["sw/a.bundle", "sw/b.bundle"]
+    assert sorted(bundles) == sorted([str(fa), str(fb)])

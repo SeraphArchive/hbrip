@@ -8,7 +8,7 @@ import subprocess
 import tokenize
 
 ROOT = Path(__file__).resolve().parent
-TEXT = {".py", ".md", ".toml", ".lock", ".json", ".yml", ".yaml", ".spec"}
+TEXT = {".py", ".md", ".toml", ".lock", ".json", ".yml", ".yaml", ".spec", ".rs"}
 DRIVE = re.compile(r"\b[A-Za-z]:[\\/]")
 HOST = re.compile(r"(?<![\w\x3a\x2f])\x2f(?:home|Users|mnt|workspace|tmp|opt|var|etc|usr)(?:\x2f|\b)")
 UNC = re.compile(r"(?<!\\)\\{2,4}[A-Za-z0-9_.-]+\\{1,2}[A-Za-z0-9_.-]+")

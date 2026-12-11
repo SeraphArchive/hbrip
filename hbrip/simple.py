@@ -89,6 +89,9 @@ def _parser(name):
     ap.add_argument("--memory-budget", dest="memory_budget", help=argparse.SUPPRESS)
     if spec["kind"] == "preset":
         ap.add_argument("--base-lang", dest="base_lang", default="ja", choices=["ja", "en", "zhCN"])
+        ap.add_argument("--schema", dest="schema",
+                        help="MasterBin schema JSON for this run; read, not copied "
+                             "over the schema shipped with hbrip")
     if name == "translation":
         ap.add_argument("--roots", help="comma-separated: lua,master,ui,contents (default all)")
     if spec["kind"] in ("all", "media") and name != "movies":
@@ -173,7 +176,8 @@ def run(argv):
         roots = [r.strip() for r in parsed.roots.split(",")] if getattr(parsed, "roots", None) else None
         return presets.run_preset(spec["preset"], str(gp.catalog_dir), out,
                                   base_lang=parsed.base_lang, roots=roots,
-                                  workers=parsed.workers, budget=budget)
+                                  workers=parsed.workers, budget=budget,
+                                  schema=parsed.schema)
     if spec["kind"] == "media":
         from . import media
         fmt = getattr(parsed, "audio_format", "opus")

@@ -12,6 +12,7 @@ __pycache__/
 htmlcov/
 /build/
 /dist/
+/rust/target/
 
 # Local extraction output, captures and game inputs
 /out/

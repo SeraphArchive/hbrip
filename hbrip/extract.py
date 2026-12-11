@@ -237,13 +237,21 @@ def extract_bundle(target, db_path, out_root, types, path_glob=None, mesh_format
     idx = Index(db_path)
     try:
         dep_map = None
-        if catalog_db:
+        dep_path_resolver = None
+        name = os.path.basename(str(target))
+        # Prefer unified AssetIndexDB L0 dependency edges (spans installed/cached/fetched)
+        closure_rows = idx.db.dep_closure_for_bundle_file(name)
+        if closure_rows:
+            dep_map = {name: [r["bundle_file"] for r in closure_rows]}
+            path_by_file = {r["bundle_file"]: r["abs_path"] for r in closure_rows if r.get("abs_path")}
+            dep_path_resolver = path_by_file.get
+        elif catalog_db:
             from . import catalog as _catalog
-            name = os.path.basename(str(target))
             deps = _catalog.bundle_deps_for(catalog_db, name)
             if deps:
                 dep_map = {name: deps}   # the target's pre-flattened catalog closure
-        loader = BundleLoader(idx, dep_map=dep_map, max_bundles=max_bundles)
+        loader = BundleLoader(idx, dep_map=dep_map, max_bundles=max_bundles,
+                              dep_path_resolver=dep_path_resolver)
         env, target_cabs = loader.load_closure_env(target)
         cont = _container_map(env)
         hier = Hierarchy(env, cont)

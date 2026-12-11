@@ -1,0 +1,11 @@
+[package]
+name = "hbr-unity-meta"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bounded UnityFS/SerializedFile metadata reader and Addressables v2 catalog parser for hbrip"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"

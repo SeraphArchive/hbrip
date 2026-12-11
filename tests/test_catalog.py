@@ -397,7 +397,7 @@ def test_cmd_catalog_cli(tmp_path):
     assert rc == 0
     assert (out / "catalog" / "catalog.json").exists()
     assert (out / "catalog" / "addresses.tsv").exists()
-    assert (out / ".hbrip" / "catalog.sqlite").exists()
+    assert (out / ".hbrip" / "asset_index.sqlite").exists()
 
 
 # ---- asset(path,type,bundle) table + bundles_for_paths resolver ----

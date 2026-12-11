@@ -47,10 +47,52 @@ _INNER_PW = hashlib.sha256(_INNER_KEY).digest()
 _SCHEMA_PATH = pathlib.Path(__file__).with_name("masterbin_schema.json")
 
 
+def bundled_schema_path() -> pathlib.Path:
+    """The schema shipped beside this module. Callers that pass ``--schema`` must
+    not write here: an installed package keeps the schema it was built with."""
+    return _SCHEMA_PATH
+
+
+def schema_digest(path) -> str:
+    """SHA-256 of one read of the schema file. Prefer :func:`read_schema` when the
+    digest must match the bytes that were decoded: this reads the file again."""
+    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+
+
+def read_schema(path) -> tuple:
+    """Read ``path`` once. Returns ``(parsed, sha256)`` of that one byte string.
+
+    The caller keeps both. Decoding and the reported digest then share the bytes
+    even if the file is edited afterwards. The file is not copied anywhere.
+    """
+    try:
+        raw = pathlib.Path(path).read_bytes()
+    except OSError as exc:
+        raise OSError(f"master schema not readable: {path}: {exc.strerror}") from None
+    try:
+        loaded = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"master schema is not JSON: {path}: {exc}") from None
+    if not isinstance(loaded, dict):
+        raise ValueError(f"master schema must be a JSON object: {path}")
+    return loaded, hashlib.sha256(raw).hexdigest()
+
+
+def load_schema(path=None) -> dict:
+    """Read one schema document. ``None`` is the bundled schema. A supplied path
+    is read as given and is never copied over the bundled file. The result is not
+    cached: two targets in one process must not share a schema."""
+    if path is None:
+        parsed, _digest = read_schema(_SCHEMA_PATH)
+        return parsed
+    parsed, _digest = read_schema(path)
+    return parsed
+
+
 @functools.lru_cache(maxsize=1)
 def _schema() -> dict:
     """{'classes': {name: {'gen','fields':[[jsonName,csType],...]}}, 'enums': [...]}"""
-    return json.loads(_SCHEMA_PATH.read_text(encoding="utf-8"))
+    return load_schema(None)
 
 
 def _aes_strip16(data: bytes, password: bytes) -> bytes:
@@ -209,15 +251,31 @@ def table_type(name: str) -> str:
     return name if name.endswith("List") else name + "List"
 
 
-def has_schema(name: str) -> bool:
-    return table_type(name) in _schema()["classes"]
+def _resolve_schema(schema):
+    """``None`` is the bundled schema. Anything else is used as given.
+
+    An empty string is not ``None``, so it is not the bundled schema: it fails
+    when read. A dict is the already-loaded document and is not read from disk.
+    """
+    if schema is None:
+        return _schema()
+    if isinstance(schema, dict):
+        return schema
+    return load_schema(schema)
 
 
-def unpack_to_obj(raw: bytes, table: str) -> dict:
+def has_schema(name: str, schema=None) -> bool:
+    """``schema`` is a loaded document or a path. ``None`` uses the bundled schema."""
+    return table_type(name) in _resolve_schema(schema)["classes"]
+
+
+def unpack_to_obj(raw: bytes, table: str, schema=None) -> dict:
     """Full pipeline → decoded object ``{"items": [ {field: value, ...}, ... ]}``.
-    `table` is the TextAsset name (e.g. ``MasterAccessoryLevel``). Raises ``KeyError``
-    if the table type is unknown to the shipped schema."""
-    sch = _schema()
+    `table` is the TextAsset name (e.g. ``MasterAccessoryLevel``). ``schema`` is a
+    loaded document or a path to one; ``None`` uses the bundled schema and does not
+    read or write any other file. Raises ``KeyError`` if the table type is unknown
+    to the schema that was actually supplied."""
+    sch = _resolve_schema(schema)
     ltype = table_type(table)
     if ltype not in sch["classes"]:
         raise KeyError(f"unknown master table {table!r} ({ltype} not in schema)")
@@ -226,5 +284,5 @@ def unpack_to_obj(raw: bytes, table: str) -> dict:
     return r.obj(ltype)
 
 
-def unpack_to_json(raw: bytes, table: str, indent: int = 1) -> str:
-    return json.dumps(unpack_to_obj(raw, table), ensure_ascii=False, indent=indent)
+def unpack_to_json(raw: bytes, table: str, indent: int = 1, schema=None) -> str:
+    return json.dumps(unpack_to_obj(raw, table, schema=schema), ensure_ascii=False, indent=indent)

@@ -3,6 +3,10 @@ import json, pathlib
 from . import register
 from .. import lua, luadeobf, masterbin
 
+# Set by the caller for one extraction. None means the bundled schema. A path
+# here is read, never copied onto the schema shipped beside the module.
+ACTIVE_SCHEMA = None
+
 
 def _raw(obj):
     data = obj.read()
@@ -22,7 +26,7 @@ def export_text(obj, dst):
     if "/luatolocalizebin/" in low:
         try:
             dst.write_text(
-                masterbin.unpack_to_json(raw, "LuaToLocalizeTableList"),
+                masterbin.unpack_to_json(raw, "LuaToLocalizeTableList", schema=ACTIVE_SCHEMA),
                 encoding="utf-8",
             )
             return ".json"
@@ -37,10 +41,10 @@ def export_text(obj, dst):
         if i != -1:
             table = table[:i]
         try:
-            if masterbin.has_schema(table):
+            if masterbin.has_schema(table, ACTIVE_SCHEMA):
                 # AES -> gzip -> AES -> Brotli -> MemoryPack -> field-named JSON.
                 # Write to dst (the temp) + return; extract renames it to .json.
-                dst.write_text(masterbin.unpack_to_json(raw, table), encoding="utf-8")
+                dst.write_text(masterbin.unpack_to_json(raw, table, schema=ACTIVE_SCHEMA), encoding="utf-8")
                 return ".json"
             # No schema (legacy FlatBuffers or unknown) -> emit the most-decrypted
             # bytes we can. unpack_memorypack assumes an inner AES+Brotli layer that

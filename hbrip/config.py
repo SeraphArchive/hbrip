@@ -84,5 +84,13 @@ class GamePaths:
         return self.bundles_dir.parent  # .../StreamingAssets/aa
 
     @property
+    def data_dir(self):
+        return self.root / "HeavenBurnsRed_Data"
+
+    @property
+    def resources_assets(self):
+        return self.data_dir / "resources.assets"
+
+    @property
     def catalog_hash(self):
         return read_catalog_hash(self.catalog_dir)

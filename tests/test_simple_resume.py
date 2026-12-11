@@ -1,3 +1,37 @@
+def _populate_normalized(db, bundle):
+    from hbrip.index_db import (
+        AssetIndexDB,
+        BundleL1Scan,
+        STANDARD_UNITY_CLASS_IDS,
+        SerializedFileScan,
+        stable_installation_id,
+    )
+    with AssetIndexDB(db) as adb:
+        bid, _ = adb.register_standalone_bundle(bundle, installation_id=stable_installation_id(bundle.parent))
+        adb.commit_l1_scan(
+            bid,
+            BundleL1Scan(
+                serialized_files=(
+                    SerializedFileScan(
+                        internal_name="C",
+                        format_version=22,
+                        unity_version="0.0.0",
+                        target_platform=19,
+                        objects=(
+                            (1, STANDARD_UNITY_CLASS_IDS["Texture2D"], 0, 10),
+                            (2, STANDARD_UNITY_CLASS_IDS["Mesh"], 10, 10),
+                        ),
+                        external_refs=(),
+                        containers=(
+                            ("Assets/X.png", 0, 1),
+                            ("Assets/X.mesh", 0, 2),
+                        ),
+                    ),
+                )
+            ),
+        )
+
+
 def test_rerunning_a_category_skips_what_it_finished(monkeypatch, tmp_path):
     """Running images twice extracts each bundle once."""
     from hbrip import simple
@@ -12,30 +46,17 @@ def test_rerunning_a_category_skips_what_it_finished(monkeypatch, tmp_path):
     extracted = []
 
     def fake_build(bundles, db, **k):
-        import sqlite3
-        con = sqlite3.connect(db)
-        con.executescript(
-            "CREATE TABLE IF NOT EXISTS asset(bundle TEXT, cab TEXT, asset_path TEXT, type TEXT, path_id INTEGER);"
-            "CREATE TABLE IF NOT EXISTS cab(cab TEXT PRIMARY KEY, bundle TEXT);"
-            "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);"
-            "CREATE TABLE IF NOT EXISTS done_bundle(bundle TEXT PRIMARY KEY);")
-        con.execute("INSERT INTO asset VALUES(?,?,?,?,?)",
-                    (str(bundle), "C", "Assets/X.png", "Texture2D", 1))
-        con.execute("INSERT INTO asset VALUES(?,?,?,?,?)",
-                    (str(bundle), "C", "Assets/X.obj", "Mesh", 2))
-        con.commit(); con.close()
+        _populate_normalized(db, bundle)
 
     monkeypatch.setattr(index, "build_index", fake_build)
     monkeypatch.setattr(cli, "_extract_worker",
                         lambda args: extracted.append(args[0]) or (args[0], "done", 1, {}))
     monkeypatch.setattr(cli, "_bar", lambda total, desc: (_Null(), None))
 
-    # --workers 1 keeps the scheduler in-process: the fake worker is a local
-    # lambda, which a process pool cannot pickle.
     assert simple.run(["images", str(game), str(out), "--workers", "1"]) == 0
     assert extracted == [str(bundle)]
     assert simple.run(["images", str(game), str(out), "--workers", "1"]) == 0
-    assert extracted == [str(bundle)]   # the second images run found it done
+    assert extracted == [str(bundle)]
 
 
 def test_a_category_does_not_satisfy_a_different_one(monkeypatch, tmp_path):
@@ -52,18 +73,7 @@ def test_a_category_does_not_satisfy_a_different_one(monkeypatch, tmp_path):
     extracted = []
 
     def fake_build(bundles, db, **k):
-        import sqlite3
-        con = sqlite3.connect(db)
-        con.executescript(
-            "CREATE TABLE IF NOT EXISTS asset(bundle TEXT, cab TEXT, asset_path TEXT, type TEXT, path_id INTEGER);"
-            "CREATE TABLE IF NOT EXISTS cab(cab TEXT PRIMARY KEY, bundle TEXT);"
-            "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);"
-            "CREATE TABLE IF NOT EXISTS done_bundle(bundle TEXT PRIMARY KEY);")
-        con.execute("INSERT INTO asset VALUES(?,?,?,?,?)",
-                    (str(bundle), "C", "Assets/X.png", "Texture2D", 1))
-        con.execute("INSERT INTO asset VALUES(?,?,?,?,?)",
-                    (str(bundle), "C", "Assets/X.mesh", "Mesh", 2))
-        con.commit(); con.close()
+        _populate_normalized(db, bundle)
 
     monkeypatch.setattr(index, "build_index", fake_build)
     monkeypatch.setattr(cli, "_extract_worker",
