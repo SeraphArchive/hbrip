@@ -1,6 +1,5 @@
-from hbrip.index import build_index
-from hbrip.extract import extract_bundle
 from hbrip import exporters
+from tests.conftest import export_bundle_via_worker
 
 
 def test_shared_assets_cab_monobehaviour_is_exported(samples, tmp_path):
@@ -21,11 +20,8 @@ def test_shared_assets_cab_monobehaviour_is_exported(samples, tmp_path):
     src = samples / "bsmp"
     bundle_name = "396b5c6edda62719cdcef85c1ee50e4b.bundle"
     target = str(src / bundle_name)
-    db = tmp_path / "idx.sqlite"
     out = tmp_path / "out"
-
-    build_index(sorted(src.glob("*.bundle")), db)
-    extract_bundle(target, db, out, set(exporters.supported_types()))
+    export_bundle_via_worker(target, out, types=set(exporters.supported_types()))
 
     # .sharedAssets-CAB asset: PostProcessResources is a ScriptableObject (null
     # m_GameObject, no container) -> now consolidated into a per-CAB subassets

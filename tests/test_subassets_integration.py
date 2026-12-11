@@ -3,18 +3,15 @@ _unnamed/subassets/<cab>.json map instead of one file each."""
 import json
 import UnityPy  # noqa
 from hbrip import config  # noqa
-from hbrip.index import build_index
-from hbrip.extract import extract_bundle
 from hbrip.exporters import supported_types
+from tests.conftest import export_bundle_via_worker
 
 
 def test_unnamed_mb_consolidated_into_per_cab_map(samples, tmp_path):
     src = samples / "census"
     target = str(src / "0ffcf1501042c1ff7ff405445607f814.bundle")  # 4 unnamed MBs today
-    db = tmp_path / "i.sqlite"
-    build_index(sorted(src.glob("*.bundle")), db)
     out = tmp_path / "out"
-    extract_bundle(target, str(db), out, set(supported_types()))
+    export_bundle_via_worker(target, out, types=set(supported_types()))
 
     # No standalone unnamed MB/SO files remain.
     assert not list(out.glob("_unnamed/MonoBehaviour/**/*.json"))

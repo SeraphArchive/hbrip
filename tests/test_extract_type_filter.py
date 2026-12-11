@@ -4,14 +4,13 @@ Component MonoBehaviours are normally *folded* into their owning GameObject's
 consolidated `.hierarchy.json` rather than emitted standalone. That folding
 presupposes GameObject export is active. When a user restricts `--types` to a
 set that excludes GameObject, the owning GO file is never produced, so a folded
-component would vanish entirely. extract_bundle must fall back to exporting such
+component would vanish entirely. The worker export path must fall back to exporting such
 components standalone in that case.
 """
 import json
 import UnityPy  # noqa
 from hbrip import config  # noqa
-from hbrip.index import build_index
-from hbrip.extract import extract_bundle
+from tests.conftest import export_bundle_via_worker
 
 
 def _captured_mb_count(out):
@@ -36,10 +35,8 @@ def test_restricted_types_excluding_gameobject_keep_component_mbs(samples, tmp_p
     n_mb = sum(1 for o in UnityPy.load(target).objects if o.type.name == "MonoBehaviour")
     assert n_mb >= 2, "fixture precondition: bundle should hold a component + a standalone MB"
 
-    db = tmp_path / "i.sqlite"
-    build_index(sorted(src.glob("*.bundle")), str(db))
     out = tmp_path / "out"
-    extract_bundle(target, str(db), out, {"MonoBehaviour", "ScriptableObject"})
+    export_bundle_via_worker(target, out, types={"MonoBehaviour", "ScriptableObject"})
 
     # Every MonoBehaviour in the bundle is captured despite GameObject being
     # excluded from the type filter (no silent loss of folded components).

@@ -23,7 +23,7 @@ def public_files():
              "--cached", "--others", "--exclude-standard"], cwd=ROOT)
         return sorted({ROOT / name.decode("utf-8") for name in raw.split(b"\0") if name})
     files = [ROOT / name for name in ("README.md", "LICENSE", "AGENTS.md", "pyproject.toml",
-             "uv.lock", "entry.py", "hbrip.spec", "hbrip-worker.spec", "build.py",
+             "uv.lock", "hbrip-worker.spec", "build.py",
              "check_source.py", ".gitignore")]
     for name in ("hbrip", "backends", "rust", "docs", "tests", ".github"):
         base = ROOT / name

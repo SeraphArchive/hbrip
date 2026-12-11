@@ -1,6 +1,5 @@
-from hbrip.index import build_index
-from hbrip.extract import extract_bundle
 from hbrip import exporters
+from tests.conftest import export_bundle_via_worker
 
 
 def test_path_glob_filters_assets_within_bundle(samples, tmp_path):
@@ -13,12 +12,10 @@ def test_path_glob_filters_assets_within_bundle(samples, tmp_path):
     src = samples / "bsmp"
     bundle_name = "784ee7029c83bcff81045c9236c30f74.bundle"
     target = str(src / bundle_name)
-    db = tmp_path / "idx.sqlite"
     out = tmp_path / "out"
-
-    build_index(sorted(src.glob("*.bundle")), db)
-    extract_bundle(target, db, out, set(exporters.supported_types()),
-                   path_glob="*31ARoom*")
+    export_bundle_via_worker(
+        target, out, types=set(exporters.supported_types()), path_glob="*31ARoom*"
+    )
 
     files = [p for p in out.rglob("*") if p.is_file()]
     assert files, "expected at least one matching asset to be written"
@@ -35,13 +32,12 @@ def test_path_set_filters_by_container(samples, tmp_path):
     prefab's output is written and no sibling prefab leaks through."""
     src = samples / "bsmp"
     target = str(src / "784ee7029c83bcff81045c9236c30f74.bundle")
-    db = tmp_path / "idx.sqlite"
     out = tmp_path / "out"
     keep = "Assets/Contents/Image/Background/31ARoom/31ARoom_Noon.prefab"
 
-    build_index(sorted(src.glob("*.bundle")), db)
-    extract_bundle(target, db, out, set(exporters.supported_types()),
-                   path_set={keep})
+    export_bundle_via_worker(
+        target, out, types=set(exporters.supported_types()), path_set={keep}
+    )
 
     files = [p for p in out.rglob("*") if p.is_file()]
     assert files, "expected the kept prefab to be written"

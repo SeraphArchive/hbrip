@@ -1,20 +1,18 @@
 import os
 import pathlib
 import pytest
-from hbrip.index import build_index
-from hbrip.extract import extract_bundle
 from hbrip.exporters import supported_types
+from hbrip.extract import _temp_path
+from tests.conftest import export_bundle_via_worker
 
 
 def test_bc6h_exported_as_dds_no_empty_dirs(samples, tmp_path):
     """A BC6H/HDR texture UnityPy can't PNG-encode must NOT abort its bundle or
     leave empty folders behind; it is unpacked as-is to a valid DDS, and the
     bundle's other assets still export."""
-    db = tmp_path / "i.sqlite"
-    build_index(sorted((samples / "census").glob("*.bundle")), db)
     out = tmp_path / "out"
-    target = str(samples / "census" / "9849defebd21fed597261aa11f8bbe85.bundle")  # 4 BC6H + 18 other
-    written = extract_bundle(target, str(db), out, set(supported_types()))  # must NOT raise
+    target = samples / "census" / "9849defebd21fed597261aa11f8bbe85.bundle"  # 4 BC6H + 18 other
+    written = export_bundle_via_worker(target, out, types=set(supported_types()))
     assert written, "good assets should still export"
     dds = list(out.rglob("*.dds"))
     assert dds, "BC6H textures should be unpacked as-is to DDS"
@@ -26,8 +24,7 @@ def test_bc6h_exported_as_dds_no_empty_dirs(samples, tmp_path):
 def test_replace_with_retry_recovers_transient_winerror(monkeypatch, tmp_path):
     """``os.replace`` transiently failing with WinError 5/32 (Defender/Search-indexer
     holding a brief lock on a just-written file) must be retried, not surfaced as a
-    skipped asset. On a 29M-object full run this is the difference between a clean
-    extraction and thousands of silently dropped files."""
+    skipped asset."""
     import hbrip.extract as ex
     real = os.replace
     calls = {"n": 0}
@@ -44,7 +41,7 @@ def test_replace_with_retry_recovers_transient_winerror(monkeypatch, tmp_path):
     dst = tmp_path / "a.json"
     ex._replace_with_retry(src, dst)
     assert dst.read_text(encoding="utf-8") == "payload"
-    assert calls["n"] == 3  # failed twice, succeeded on the third attempt
+    assert calls["n"] == 3
 
 
 def test_replace_with_retry_reraises_non_transient(monkeypatch, tmp_path):
@@ -53,10 +50,20 @@ def test_replace_with_retry_reraises_non_transient(monkeypatch, tmp_path):
     import hbrip.extract as ex
 
     def boom(src, dst):
-        e = OSError("nope"); e.winerror = 3  # not 5/32
+        e = OSError("nope"); e.winerror = 3
         raise e
 
     monkeypatch.setattr(ex.os, "replace", boom)
     src = tmp_path / "a.part"; src.write_text("x", encoding="utf-8")
     with pytest.raises(OSError):
         ex._replace_with_retry(src, tmp_path / "a.json")
+
+
+def test_temp_path_is_per_process_unique(tmp_path):
+    """Two workers extracting different bundles can map to the same output path;
+    the temp must carry this process's PID so they never share one '.part' file."""
+    dst = pathlib.Path("Foo.json")
+    tmp = _temp_path(dst)
+    assert tmp.name == f"Foo.part.{os.getpid()}.json"
+    assert tmp.suffix == ".json"
+    assert ".part." in tmp.name

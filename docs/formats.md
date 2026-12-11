@@ -77,9 +77,9 @@ explicit decoder work. The shipped schema is version-dependent, not a promise
 that all future tables are supported.
 
 To regenerate the schema from an Il2CppDumper `dump.cs`, use
-`tools/gen_schema_from_dumpcs.py`, or the same generator through the frozen
-executable with `hbrip advanced masterbin-schema --dump <dump.cs> --out <schema.json>`.
-Both call `hbrip/schema.py`; the input and the destination are explicit and
+`tools/gen_schema_from_dumpcs.py`, or the native Rust generator through the
+executable with `hbrip advanced masterbin-schema --dump <dump.cs> --out <schema.json>`
+(`hbr-masterdata/src/schema_gen.rs`). Both take an explicit input and destination and
 neither command reads a game install. For per-class decompiled MasterData C#
 files, use `tools/gen_masterbin_schema.py` with the `FlatbufferNative` source
 directory. The generators read `MemoryPackable` layouts and ordered
@@ -135,10 +135,10 @@ leaves any previous projection untouched and a look-alike temp name that already
 existed is not touched.
 
 The projection is refused, with the command exiting non-zero and no file
-written, when the catalog's key list repeats a decoded key. The parser builds
-`Catalog.resources` as a dict keyed by the decoded value and keeps the last
-occurrence, so earlier locations of a repeated key are already gone; Python
-equality also makes an integer key `1` collide with a boolean key `true`.
+written, when the catalog's key list repeats a decoded key. The parser tracks
+last-wins key lookup (`resources_last_wins`) alongside exact collision metadata,
+including integer `1` colliding with boolean `true` for compatibility with the
+legacy catalog semantics.
 Emitting the surviving entry would report a key while silently omitting some of
 its locations, so the projection stops instead. This limit is structural: the
 default manifest and extraction keep their existing last-occurrence behavior.
@@ -198,13 +198,14 @@ replace.
 
 ## CRIWARE
 
-`criware.py` identifies files by magic instead of relying on extensions. `utf.py`
-reads CRI UTF tables. AWB banks are paired to ACB cue sheets by the content MD5 in
-`StreamAwbHash`, preserving cue names when available. HCA decoding uses the
-configured keycode through vgmstream. WAV is the decoded intermediate; final audio
-can be Opus, Vorbis, FLAC or WAV. The default Opus conversion is lossy.
+`hbr-media` identifies files by magic instead of relying on extensions and reads
+CRI `@UTF` tables (with `hbrip/utf.py` kept as a lightweight helper for tests).
+AWB banks are paired to ACB cue sheets by the content MD5 in `StreamAwbHash`,
+preserving cue names when available. HCA decoding uses the configured keycode
+through vgmstream. WAV is the decoded intermediate; final audio can be Opus,
+Vorbis, FLAC or WAV. The default Opus conversion is lossy.
 
-`usm.py` iterates CRID chunks, reads metadata and removes the CRIWARE video mask
+`hbr-media` iterates CRID/USM chunks, reads metadata and removes the CRIWARE video mask
 before building IVF/VP9 frames. Merely recognizing VP9 metadata is insufficient:
 real-input validation must decode the frames, not just run ffprobe. ffmpeg remuxes
 the stream without re-encoding. Tool availability and unsupported streams can

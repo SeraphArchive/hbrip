@@ -37,8 +37,8 @@ Releases ship as split Windows x64 archives on [Releases](https://github.com/Ser
    ```
 
 Use `scripts`, `images` or `translation` instead of `unpack` for selected content;
-these commands need no media tools. Run `.\hbrip.exe --help` for native and
-legacy commands. Game files are supplied by you.
+these commands need no media tools. Run `.\hbrip.exe --help` for all native
+asset-core, plain, and `advanced` commands. Game files are supplied by you.
 
 ## Building
 

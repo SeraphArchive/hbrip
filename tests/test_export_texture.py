@@ -26,9 +26,9 @@ _BASE = str(_FIXTURES)
 
 
 def _find_bc6h():
-    for f in glob.glob(_BASE + r"\**\*.bundle", recursive=True):
+    for f in pathlib.Path(_BASE).rglob("*.bundle"):
         try:
-            env = UnityPy.load(f)
+            env = UnityPy.load(str(f))
         except Exception:
             continue
         for o in env.objects:

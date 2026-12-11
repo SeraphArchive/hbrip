@@ -3,9 +3,9 @@
 Real game inputs are optional and ignored. Supply them under `tests/fixtures`,
 or set `HBRIP_TEST_FIXTURES` to a local fixture root with this layout:
 
-- `bsmp/`, `census/`, `batch/`: small sets of Unity bundle files.
+- `bsmp/`, `census/`: small sets of Unity bundle files.
 - `acb_work/VP_INatsume_Duel.acb` and its paired `.awb`: cue-name checks.
-- `awb_<content-hash>` files at the fixture root: extensionless audio banks.
+- `luatolocalize_work/MC04_01_01_01_zhTW.lua`: optional Lua localization sample.
 - `masterbin/<table>.bytes`: optional encrypted MasterBin regression samples.
 
 The MasterBin regression tests use MasterOctopusHuntingEnemy, MasterLiveMusic,

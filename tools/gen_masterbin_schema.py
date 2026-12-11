@@ -31,7 +31,8 @@ def build(src_dir: str) -> dict:
     classes: dict[str, dict] = {}
     enums: set[str] = set()
     for path in sorted(glob.glob(os.path.join(src_dir, "*.cs"))):
-        lines = open(path, encoding="utf-8").read().splitlines()
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
         for ln in lines:
             m = _ENUM.search(ln)
             if m:
@@ -73,5 +74,6 @@ if __name__ == "__main__":
     src = sys.argv[1]
     out = sys.argv[2] if len(sys.argv) > 2 else "masterbin_schema.json"
     sch = build(src)
-    json.dump(sch, open(out, "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
+    with open(out, "w", encoding="utf-8") as fh:
+        json.dump(sch, fh, ensure_ascii=False, separators=(",", ":"))
     print(f"wrote {out}: {len(sch['classes'])} classes, {len(sch['enums'])} enums")

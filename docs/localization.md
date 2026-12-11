@@ -2,7 +2,7 @@
 
 ## Preset selection
 
-`presets.py` defines case-insensitive path rules over original asset paths and
+`hbr-asset-core/src/presets.rs` defines case-insensitive path rules over original asset paths and
 relocates their outputs into purpose-specific trees. It uses a parseable catalog
 when available; otherwise it builds an index of locally available bundles.
 Resolve-only mode writes the selected bundle list without extracting assets.
@@ -25,11 +25,12 @@ language implicitly; `--base-lang` makes that explicit in the output tree.
 
 ## Language-pack generation
 
-`hbrip advanced make-langpack` consumes extracted global and source-build trees.
-`langpack/mapper.py` reads reference overlays and image/font configs;
-`strings.py` tokenizes translatable Lua strings; `text.py` aligns base/source
-strings and fills labels; `assets.py` resolves and copies image/font assets;
-`build.py` assembles the output.
+`hbrip advanced make-langpack` consumes extracted global and source-build trees
+via the native Rust pipeline in `hbr-story-data/src/langpack.rs` (with MIT-clean
+Traditional-to-Simplified Chinese fallback conversion in `zh_convert.rs`): it
+reads reference overlays and image/font configs, tokenizes translatable Lua
+strings, aligns base/source strings to fill labels, resolves and copies
+image/font assets, and writes the pack and report.
 
 The text key is uppercase MD5 of the UTF-8 base string. Reference overlays define
 the allowed label set. Positional pairing is accepted only where source/base

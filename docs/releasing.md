@@ -53,24 +53,23 @@ directory to `build.py --upx-dir`. Locally, UPX can be supplied on PATH or with
 `--upx-dir <directory>`; an explicit directory must contain `upx.exe`. Use
 `--no-upx` to build without native-library compression for comparison.
 
-PyInstaller compresses eligible DLL/PYD inputs before assembling the executable.
-It preserves its built-in exclusions for incompatible binaries, including CFG
-images. Do not run UPX over the completed one-file executable: its payload is a
-PyInstaller archive. Smoke checks run against the resulting packaged executable.
+PyInstaller compresses eligible DLL/PYD inputs before assembling the directory
+distribution. It preserves its built-in exclusions for incompatible binaries,
+including CFG images. Smoke checks run against the resulting packaged worker.
 Python bytecode/resources are already compressed by PyInstaller, so UPX cannot
 eliminate the full runtime/dependency size.
 
 The spec collects required data resources without duplicate Python source files.
-Crypto's upstream self-tests, fsspec's test configuration and pytest are excluded;
-runtime algorithms and native libraries remain included. The build checks that
-these test-only modules are absent. Preserve UnityPy resources, archspec CPU data, zhconv's
-dictionary and the MasterBin schema when changing collection rules.
+Crypto's upstream self-tests, fsspec's test configuration, legacy CLI dependencies
+(`zhconv`, `rich`, `psutil`) and pytest are excluded; runtime algorithms and
+native libraries remain included. The build checks that test-only modules are
+absent. Preserve UnityPy resources, archspec CPU data and the MasterBin schema
+when changing collection rules.
 
 ## Package contents
 
 `build.py` checks public source, runs tests, and supports split native packaging
-(`--mode split`, the default) as well as `--mode core`, `--mode worker`, and
-`--mode legacy-onefile`:
+(`--mode split`, the default) as well as `--mode core` and `--mode worker`:
 
 ```text
 dist/releases/hbrip-<version>-windows-x64-core.zip
@@ -80,11 +79,11 @@ dist/releases/hbrip-worker-unitypy-<version>-windows-x64.zip.sha256
 ```
 
 The core archive contains the native Rust `hbrip.exe` and `hbr-unity-meta.exe`
-binaries, MasterBin schema, README and LICENSE. The optional worker archive is a
-directory-based PyInstaller distribution (`hbrip-worker.spec`) with upstream
-notices and a `component.json` SHA-256 manifest that can be installed offline
-with `hbrip components install <archive>`. `--mode legacy-onefile` retains the
-single-file PyInstaller bundle (`hbrip-<version>-windows-x64.zip`).
+binaries, MasterBin schema, third-party crate license notices under `licenses/`,
+README and LICENSE. The optional worker archive is a directory-based PyInstaller
+distribution (`hbrip-worker.spec`) with runtime upstream notices and a
+`component.json` SHA-256 manifest that can be installed offline with
+`hbrip components install <archive>`.
 
 The build collects installed distribution notices, including vendored notices,
 plus Python's license and PyInstaller's bootloader license. Use a dedicated locked
@@ -108,10 +107,10 @@ source-file selection when Git metadata is absent.
 secrets, captures, game files, extracted data, private tools and agent session state
 local. Ignore rules do not remove files already tracked: inspect `git ls-files`
 as well as `git status --short` before exporting a fresh repository. Keep the
-maintained specs (`hbrip-worker.spec`, `hbrip.spec`), lock files (`uv.lock`,
+maintained worker spec (`hbrip-worker.spec`), lock files (`uv.lock`,
 `rust/Cargo.lock`), public schema generators and catalog probe included.
 
-Binary packages (`core`, `worker` and `legacy-onefile`) are staged from an
+Binary packages (`core` and `worker`) are staged from an
 allowlist, scanned for this build's repository and Python environment paths,
 and accompanied by a SHA-256 checksum. Embedded `hbrip` and `backends` bytecode,
 including nested functions and the entry point, is also checked for absolute

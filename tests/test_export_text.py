@@ -3,9 +3,8 @@ from hbrip import config  # noqa
 from hbrip import lua
 from hbrip.exporters import get_exporter
 from hbrip.naming import output_path_for
-from hbrip.index import build_index
-from hbrip.extract import extract_bundle
 from hbrip import exporters
+from tests.conftest import export_bundle_via_worker
 
 
 def test_looks_like_text():
@@ -34,11 +33,9 @@ def test_lua_extract_dot_lua_deobfuscated_with_namemap(samples, tmp_path):
     minified locals semantically renamed, leave dialogue/voice strings intact,
     and emit a <name>.lua.namemap.json sidecar."""
     src = samples / "bsmp"
-    target = str(src / "74a66ddd07c5bea6cddbc4e8681f1f46.bundle")
-    db = tmp_path / "idx.sqlite"
+    target = src / "74a66ddd07c5bea6cddbc4e8681f1f46.bundle"
     out = tmp_path / "out"
-    build_index(sorted(src.glob("*.bundle")), db)
-    extract_bundle(target, db, out, set(exporters.supported_types()))
+    export_bundle_via_worker(target, out, types=set(exporters.supported_types()))
 
     lua_path = (out / "Assets" / "Lua" / "Jamaisvu" / "MemoryStory"
                 / "MTsukishiro" / "MemoryStory_01_MTsukishiro.lua")
@@ -87,9 +84,9 @@ def test_luatolocalize_bin_decoded_to_json(samples, tmp_path):
     obj = _FO(1, raw)
     cont = {1: cpath}
 
-    # Mirror extract_bundle's per-object contract: extract names the dst from the
+    # Mirror the worker's per-object export contract: extract names the dst from the
     # container path, the exporter writes to a ".part" tmp and returns the final
-    # suffix, then extract renames tmp -> <stem><suffix>.
+    # suffix, then the worker renames tmp -> <stem><suffix>.
     dst = output_path_for(obj, cont, tmp_path, "")
     dst = _textasset_dst(dst, cpath)
     tmp = _temp_path(dst)
@@ -131,7 +128,7 @@ def test_excel_masterbin_pipeline_to_json(tmp_path):
     obj = _FO(1, raw)
     cont = {1: cpath}
 
-    # Mirror extract_bundle's per-object contract.
+    # Mirror the worker's per-object export contract.
     dst = output_path_for(obj, cont, tmp_path, "")
     dst = _textasset_dst(dst, cpath)
     tmp = _temp_path(dst)

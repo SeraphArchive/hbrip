@@ -1,14 +1,14 @@
 [project]
 name = "hbrip"
 version = "0.1.0"
-description = "Command-line asset extractor for Heaven Burns Red"
+description = "Command-line asset extractor and UnityPy worker for Heaven Burns Red"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
   "UnityPy==1.25.0", "Pillow", "texture2ddecoder", "etcpak", "astc-encoder-py",
-  "lz4", "pycryptodome", "psutil", "rich", "brotli", "zhconv",
+  "lz4", "pycryptodome", "brotli",
 ]
 [project.optional-dependencies]
 dev = ["pytest", "pyinstaller"]
@@ -16,12 +16,12 @@ dev = ["pytest", "pyinstaller"]
 Repository = "https://github.com/SeraphArchive/hbrip"
 Issues = "https://github.com/SeraphArchive/hbrip/issues"
 [project.scripts]
-hbrip = "hbrip.cli:main"
+hbrip-unitypy-worker = "backends.unitypy.worker_entry:main"
 [build-system]
 requires = ["hatchling==1.32.3"]
 build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
-packages = ["hbrip"]
+packages = ["hbrip", "backends"]
 [tool.hatch.build.targets.sdist]
-include = ["/hbrip", "/backends", "/rust", "/tests/*.py", "/tests/fixtures/README.md", "/tools/gen_masterbin_schema.py", "/tools/gen_schema_from_dumpcs.py", "/tools/probe_catalog.py", "/docs/*.md", "/entry.py", "/hbrip.spec", "/hbrip-worker.spec", "/build.py", "/check_source.py", "/pyproject.toml", "/uv.lock", "/README.md", "/LICENSE", "/AGENTS.md", "/.gitignore", "/.github/workflows/*.yml", "/.github/actions/setup-upx/action.yml"]
+include = ["/hbrip", "/backends", "/rust", "/tests/*.py", "/tests/fixtures/README.md", "/tools/gen_masterbin_schema.py", "/tools/gen_schema_from_dumpcs.py", "/tools/probe_catalog.py", "/docs/*.md", "/hbrip-worker.spec", "/build.py", "/check_source.py", "/pyproject.toml", "/uv.lock", "/README.md", "/LICENSE", "/AGENTS.md", "/.gitignore", "/.github/workflows/*.yml", "/.github/actions/setup-upx/action.yml"]
 exclude = ["/rust/target", "**/__pycache__", "**/*.py[cod]"]

@@ -36,7 +36,7 @@ jobs:
       - name: Install locked dependencies
         run: uv sync --locked --extra dev
       - name: Check public source
-        run: python check_source.py
+        run: uv run --locked python check_source.py
       - name: Check whitespace
         run: git diff --check
       - name: Test Rust workspace

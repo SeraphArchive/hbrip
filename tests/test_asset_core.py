@@ -1,6 +1,6 @@
 """End-to-end tests for 03-asset-core: persistent UnityPy Worker, native Rust CLI,
 JSON-RPC 2.0 server (stdio + Named Pipe/Unix socket), strict dependency closure,
-mock HTTP CDN fetch (§4.1), offline component verification, and legacy CLI delegation.
+mock HTTP CDN fetch (§4.1), offline component verification, and zero-Python routing.
 """
 from __future__ import annotations
 
@@ -270,11 +270,14 @@ def test_remote_only_blocks_export_and_cdn_fetch_respects_opt_in_and_integrity(t
     db_path = data_dir / "asset_index.sqlite"
     data_dir.mkdir(parents=True, exist_ok=True)
 
-    # Seed a minimal schema v2 database via AssetIndexDB (Python -> Rust interop check!)
-    from hbrip.index_db import AssetIndexDB
-
-    with AssetIndexDB(db_path):
-        pass
+    # Initialize a minimal schema v2 database via native Rust `hbrip index gc`
+    init_res = subprocess.run(
+        [str(exe), "--data-dir", str(data_dir), "--json", "index", "gc"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert init_res.returncode == 0, init_res.stderr + init_res.stdout
     conn = sqlite3.connect(str(db_path))
     try:
         conn.execute(
@@ -410,10 +413,10 @@ def test_remote_only_blocks_export_and_cdn_fetch_respects_opt_in_and_integrity(t
         srv.shutdown()
 
 
-def test_legacy_cli_delegation_preserves_help_and_exit_code(tmp_path):
+def test_native_plain_scripts_help_runs_without_python(tmp_path):
     exe = _require_rust_cli()
     env = os.environ.copy()
-    env["HBRIP_PYTHON"] = sys.executable
+    env["HBRIP_PYTHON"] = str(tmp_path / "nonexistent-python.exe")
     res = subprocess.run(
         [str(exe), "scripts", "--help"],
         capture_output=True,
@@ -495,14 +498,9 @@ def test_worker_dynamic_allow_roots_and_scan_bundle_serialization(tmp_path):
         proc.wait(timeout=10)
 
 
-def test_python_rust_sqlite_interop_idempotent_l0_and_sound_export(tmp_path):
-    from hbrip.catalog import Catalog
-    from hbrip.index_db import AssetIndexDB, stable_installation_id
-    from hbrip.local_assets import sound_file_hash_name
-    from hbrip.media_index import index_sound_directories
-    from hbrip.sources import AssetState, resolve_bundle_sources, select_effective_catalog
-    from hbrip.version_diff import load_catalog_snapshot
-    from tests.test_asset_index_engine import _build_catalog_v
+def test_rust_idempotent_l0_snapshot_sound_export_and_bg_pause(tmp_path):
+    import zlib
+    from tests.conftest import build_synthetic_catalog, sound_file_hash_name
 
     exe = _require_rust_cli()
     data_dir = tmp_path / "data"
@@ -518,7 +516,7 @@ def test_python_rust_sqlite_interop_idempotent_l0_and_sound_export(tmp_path):
     (sw / "a_v1.bundle").write_bytes(b"UnityFS\x00not_real")
     (sound / sound_file_hash_name("Sound/SV0055.acb")).write_bytes(b"@UTF" + b"\x00" * 60)
 
-    raw_cat = _build_catalog_v(
+    raw_cat = build_synthetic_catalog(
         [("a_v1.bundle", "bn_a", "11" * 16, 100), ("snd.bundle", "bn_snd", "22" * 16, 200)],
         [("Assets/A.bytes", ["a_v1.bundle"]), ("Sound/SV0055.acb", ["snd.bundle"])],
         bhash="bh1",
@@ -534,46 +532,47 @@ def test_python_rust_sqlite_interop_idempotent_l0_and_sound_export(tmp_path):
         encoding="utf-8",
     )
 
-    # 1. Initialize DB and ingest L0 + Sound in Python
-    py_inst_id = stable_installation_id(game_root)
-    with AssetIndexDB(db_path) as db:
-        sel = select_effective_catalog(aa, asset_state=AssetState(local_asset_hash=asset_hash))
-        cat = Catalog.read_bytes(raw_cat)
-        res = resolve_bundle_sources(cat, bundles_dir=sw, game_root=game_root, load_local_list=False)
-        s1 = db.ingest_l0(cat, sel, res, installation_id=py_inst_id, raw_catalog_bytes=raw_cat)
-        assert s1["version_id"] == 1
-        index_sound_directories(db, [("install", sound)], installation_id=py_inst_id, version_id=1)
+    cat_cmd = [
+        str(exe),
+        "--data-dir",
+        str(data_dir),
+        "--json",
+        "catalog",
+        "--game",
+        str(game_root),
+        "--asset-hash",
+        asset_hash,
+        "--no-auto-cache",
+        "--index-media",
+    ]
 
-    # 2. Re-open same DB via Rust `hbrip catalog` -> must be idempotent (version_id stays 1)
-    #    and produce the exact same installation_id as Python!
-    res_cat = subprocess.run(
-        [
-            str(exe),
-            "--data-dir",
-            str(data_dir),
-            "--json",
-            "catalog",
-            "--game",
-            str(game_root),
-            "--asset-hash",
-            asset_hash,
-            "--no-auto-cache",
-            "--index-media",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    assert res_cat.returncode == 0, res_cat.stderr + res_cat.stdout
-    cdoc = json.loads(res_cat.stdout)
-    assert cdoc["installation_id"] == py_inst_id
-    assert cdoc["l0"]["version_id"] == 1
-    assert cdoc["l0"]["existing_version"] is True
-    assert cdoc["l0"]["addresses_count"] == 2
+    # 1. First catalog ingestion creates version 1
+    res_cat1 = subprocess.run(cat_cmd, capture_output=True, text=True, timeout=15)
+    assert res_cat1.returncode == 0, res_cat1.stderr + res_cat1.stdout
+    cdoc1 = json.loads(res_cat1.stdout)
+    assert cdoc1["l0"]["version_id"] == 1
+    assert cdoc1["l0"]["existing_version"] is False
+    assert cdoc1["l0"]["addresses_count"] == 2
 
-    # 3. Snapshot remains readable in Python after Rust open
-    with AssetIndexDB(db_path, read_only=True) as db:
-        assert load_catalog_snapshot(db, 1) == raw_cat
+    # 2. Second catalog ingestion is idempotent (version_id stays 1, same installation_id)
+    res_cat2 = subprocess.run(cat_cmd, capture_output=True, text=True, timeout=15)
+    assert res_cat2.returncode == 0, res_cat2.stderr + res_cat2.stdout
+    cdoc2 = json.loads(res_cat2.stdout)
+    assert cdoc2["installation_id"] == cdoc1["installation_id"]
+    assert cdoc2["l0"]["version_id"] == 1
+    assert cdoc2["l0"]["existing_version"] is True
+    assert cdoc2["l0"]["addresses_count"] == 2
+
+    # 3. Compressed catalog snapshot is stored in SQLite and round-trips byte-identically
+    conn = sqlite3.connect(str(db_path))
+    try:
+        row = conn.execute(
+            "SELECT raw_blob FROM catalog_snapshot WHERE version_id = 1"
+        ).fetchone()
+        assert row is not None
+        assert zlib.decompress(row[0]) == raw_cat
+    finally:
+        conn.close()
 
     # 4. Rust `--self-check` passes without error
     res_sc = subprocess.run(
@@ -709,8 +708,7 @@ def test_worker_fail_closed_and_cjk_unicode_roundtrip(tmp_path):
 
 def test_rpc_stdio_full_method_matrix(tmp_path):
     """Exercise all 14+ Design 03 §5 JSON-RPC methods over `hbrip serve --stdio`."""
-    from hbrip.local_assets import sound_file_hash_name
-    from tests.test_asset_index_engine import _build_catalog_v
+    from tests.conftest import build_synthetic_catalog, sound_file_hash_name
 
     exe = _require_rust_cli()
     data_dir = tmp_path / "rpc_data"
@@ -724,7 +722,7 @@ def test_rpc_stdio_full_method_matrix(tmp_path):
     (sw / "b1.bundle").write_bytes(b"UnityFS\x00dummy")
     (sound / sound_file_hash_name("Sound/BGM_01.acb")).write_bytes(b"@UTF" + b"\x00" * 60)
 
-    raw_cat1 = _build_catalog_v(
+    raw_cat1 = build_synthetic_catalog(
         [("b1.bundle", "bn_1", "11" * 16, 100), ("s1.bundle", "bn_s1", "22" * 16, 200)],
         [("Assets/A.bytes", ["b1.bundle"]), ("Sound/BGM_01.acb", ["s1.bundle"])],
         bhash="bh1",
@@ -959,11 +957,14 @@ def test_export_blocks_nonexistent_nested_game_subdir(tmp_path):
     """Verify reject_game_dir_write catches non-existent nested paths inside protected dirs."""
     exe = _require_rust_cli()
     data_dir = tmp_path / "guard_data"
-    from hbrip.index_db import AssetIndexDB
-
     data_dir.mkdir(parents=True, exist_ok=True)
-    with AssetIndexDB(data_dir / "asset_index.sqlite"):
-        pass
+    subprocess.run(
+        [str(exe), "--data-dir", str(data_dir), "--json", "index", "gc"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
 
     nested_game_out = (
         tmp_path / "HeavenBurnsRed_Data" / "StreamingAssets" / "does_not_exist" / "nested_out"
@@ -1032,3 +1033,178 @@ def test_worker_runtime_is_decoupled_from_legacy_modules(tmp_path):
     assert proc.returncode == 0, proc.stderr + proc.stdout
     leaked = json.loads(proc.stdout)["leaked"]
     assert leaked == [], f"Worker runtime unexpectedly imported legacy modules: {leaked}"
+
+
+def test_worker_export_options_schema_unity_ver_raw_only_glob_and_prune(tmp_path, monkeypatch):
+    """Synthetic CI coverage for worker `_handle_export`:
+    - `BoundedEnvCache` isolates `FALLBACK_UNITY_VERSION`
+    - `schema` override validates structure and restores `ACTIVE_SCHEMA`
+    - `path_set` accepts iterables and rejects invalid types
+    - `path_glob` works without `/`, `*`, `?`
+    - `raw_only=True` with `target_path_id` exports raw object bytes
+    - failed export prunes empty parent directories and records `skipped_records`/`skipped_types`
+    """
+    import types
+    import UnityPy
+    from backends.unitypy import worker
+    from hbrip.exporters import text as text_exporter
+
+    bundle = tmp_path / "fake.bundle"
+    bundle.write_bytes(b"UnityFS\x00dummy")
+
+    # 1. BoundedEnvCache key includes FALLBACK_UNITY_VERSION
+    prev_ver = UnityPy.config.FALLBACK_UNITY_VERSION
+    try:
+        UnityPy.config.FALLBACK_UNITY_VERSION = "2022.3.1f1"
+        k1, _ = worker.BoundedEnvCache._fingerprint([bundle], "fp")
+        UnityPy.config.FALLBACK_UNITY_VERSION = "6000.0.65f1"
+        k2, _ = worker.BoundedEnvCache._fingerprint([bundle], "fp")
+        assert k1 != k2
+    finally:
+        UnityPy.config.FALLBACK_UNITY_VERSION = prev_ver
+
+    guard = worker.PathGuard()
+    guard.set_roots([str(tmp_path)])
+    guard.set_writable_roots([str(tmp_path)])
+    cache = worker.BoundedEnvCache()
+
+    # 2. Invalid schema override fails fast (never silently falls back)
+    with pytest.raises(ValueError, match="invalid MasterBin schema"):
+        worker._handle_export(
+            {
+                "target_bundle": str(bundle),
+                "staging_dir": str(tmp_path / "out_bad_schema"),
+                "schema": "not-a-dict",
+            },
+            guard,
+            cache,
+        )
+    with pytest.raises(ValueError, match="invalid MasterBin schema"):
+        worker._handle_export(
+            {
+                "target_bundle": str(bundle),
+                "staging_dir": str(tmp_path / "out_bad_schema2"),
+                "schema": {"classes": {}},  # missing enums
+            },
+            guard,
+            cache,
+        )
+    with pytest.raises(ValueError, match="path_set must be a list"):
+        worker._handle_export(
+            {
+                "target_bundle": str(bundle),
+                "staging_dir": str(tmp_path / "out_bad_ps"),
+                "path_set": "not-a-list",
+            },
+            guard,
+            cache,
+        )
+
+    # 3. Synthetic env testing raw_only + target_path_id, exact-name path_glob,
+    #    schema restoration, unsupported type recording, and empty-dir pruning
+    class _FakeType:
+        def __init__(self, name):
+            self.name = name
+
+    class _FakeSF:
+        name = "CAB-test"
+        externals = []
+        parent = types.SimpleNamespace(name=str(bundle))
+
+    class _FakeObj:
+        def __init__(self, pid, tname, name, raw=b"RAWBYTES", fail_read=False):
+            self.path_id = pid
+            self.type = _FakeType(tname)
+            self.assets_file = _FakeSF()
+            self._name = name
+            self._raw = raw
+            self._fail_read = fail_read
+
+        def peek_name(self):
+            return self._name
+
+        def get_raw_data(self):
+            return self._raw
+
+        def read(self):
+            if self._fail_read:
+                raise RuntimeError("boom decode")
+            return types.SimpleNamespace(m_Name=self._name, m_Script=self._raw)
+
+    obj_txt = _FakeObj(10, "TextAsset", "Hero", raw=b"hello text")
+    obj_fail = _FakeObj(20, "Texture2D", "BrokenTex", fail_read=True)
+    obj_unsup = _FakeObj(30, "AudioClip", "Clip1", raw=b"AUDIO")
+    ab_typetree = {
+        "m_Container": [
+            ["Hero.txt", {"asset": {"m_FileID": 0, "m_PathID": 10}}],
+            ["Assets/Sub/Broken.png", {"asset": {"m_FileID": 0, "m_PathID": 20}}],
+            ["Assets/Audio/Clip1.wav", {"asset": {"m_FileID": 0, "m_PathID": 30}}],
+        ]
+    }
+    ab_obj = types.SimpleNamespace(
+        path_id=1,
+        type=_FakeType("AssetBundle"),
+        assets_file=_FakeSF(),
+        read_typetree=lambda: ab_typetree,
+    )
+    fake_env = types.SimpleNamespace(
+        objects=[ab_obj, obj_txt, obj_fail, obj_unsup],
+        files={str(bundle): _FakeSF()},
+    )
+    monkeypatch.setattr(
+        cache,
+        "get_or_load_with_cabs",
+        lambda paths, fp: (fake_env, False, {str(bundle): {"CAB-test"}}),
+    )
+
+    # 3a. raw_only=True + target_path_id exports raw object bytes (not decoded)
+    out_raw = tmp_path / "out_raw_obj"
+    r_raw = worker._handle_export(
+        {
+            "target_bundle": str(bundle),
+            "staging_dir": str(out_raw),
+            "target_path_id": 10,
+            "raw_only": True,
+        },
+        guard,
+        cache,
+    )
+    assert len(r_raw["exported_files"]) == 1
+    assert pathlib.Path(r_raw["exported_files"][0]).read_bytes() == b"hello text"
+    assert r_raw["exported_files"][0].endswith(".textasset.bin")
+
+    # 3b. path_glob without `/`, `*`, `?` still filters strictly to "Hero.txt"
+    out_glob = tmp_path / "out_exact_glob"
+    custom_schema = {"classes": {"Dummy": {"gen": "Object", "fields": []}}, "enums": []}
+    prev_schema = text_exporter.ACTIVE_SCHEMA
+    r_glob = worker._handle_export(
+        {
+            "target_bundle": str(bundle),
+            "staging_dir": str(out_glob),
+            "path_glob": "Hero.txt",
+            "schema": custom_schema,
+            "unity_version": "2022.3.1f1",
+        },
+        guard,
+        cache,
+    )
+    assert text_exporter.ACTIVE_SCHEMA is prev_schema
+    assert len(r_glob["exported_files"]) == 1
+    assert r_glob["counts"] == {"TextAsset": 1}
+
+    # 3c. Failed export prunes empty dirs and explicit unsupported type records skipped_types/records
+    out_fail = tmp_path / "out_fail_prune"
+    r_fail = worker._handle_export(
+        {
+            "target_bundle": str(bundle),
+            "staging_dir": str(out_fail),
+            "types": ["Texture2D", "AudioClip"],
+        },
+        guard,
+        cache,
+    )
+    assert r_fail["exported_files"] == []
+    assert r_fail["skipped_types"].get("AudioClip") == 1
+    assert any(rec[0] == "Texture2D" for rec in r_fail["skipped_records"])
+    assert any(rec[0] == "AudioClip" for rec in r_fail["skipped_records"])
+    assert not (out_fail / "Assets" / "Sub").exists()

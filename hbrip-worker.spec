@@ -1,16 +1,41 @@
 # -*- mode: python ; coding: utf-8 -*-
 """Directory-based (onedir) PyInstaller spec for the standalone UnityPy Worker component."""
 import os
-from PyInstaller.utils.hooks import collect_all, collect_dynamic_libs, collect_submodules
+from PyInstaller.utils.hooks import collect_all, collect_dynamic_libs
+
+WORKER_HBRIP_MODULES = [
+    'hbrip',
+    'hbrip.config',
+    'hbrip.dds',
+    'hbrip.extract',
+    'hbrip.gltf',
+    'hbrip.jsonutil',
+    'hbrip.lua',
+    'hbrip.luadeobf',
+    'hbrip.masterbin',
+    'hbrip.naming',
+    'hbrip.utf',
+    'hbrip.exporters',
+    'hbrip.exporters.font',
+    'hbrip.exporters.gameobject',
+    'hbrip.exporters.mesh',
+    'hbrip.exporters.mono',
+    'hbrip.exporters.structdata',
+    'hbrip.exporters.subassets',
+    'hbrip.exporters.text',
+    'hbrip.exporters.texture',
+    'backends',
+    'backends.unitypy',
+    'backends.unitypy.worker',
+    'backends.unitypy.worker_entry',
+]
 
 datas = []
 binaries = []
-hiddenimports = []
+hiddenimports = list(WORKER_HBRIP_MODULES)
 binaries += collect_dynamic_libs('texture2ddecoder')
 binaries += collect_dynamic_libs('etcpak')
 binaries += collect_dynamic_libs('astc_encoder')
-hiddenimports += collect_submodules('hbrip')
-hiddenimports += collect_submodules('backends.unitypy')
 tmp_ret = collect_all('UnityPy', include_py_files=False)
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all(
@@ -21,8 +46,6 @@ tmp_ret = collect_all(
 )
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('archspec', include_py_files=False)
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-tmp_ret = collect_all('zhconv', include_py_files=False)
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 datas += [('hbrip/masterbin_schema.json', 'hbrip')]
 binaries += collect_dynamic_libs('brotli')
@@ -45,6 +68,9 @@ a = Analysis(
         'fsspec.tests',
         'pytest',
         '_pytest',
+        'zhconv',
+        'rich',
+        'psutil',
     ],
     noarchive=False,
     optimize=0,

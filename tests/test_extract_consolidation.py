@@ -5,9 +5,8 @@ and per MonoBehaviour, flooding _unnamed with millions of files)."""
 import json
 import UnityPy
 from hbrip import config  # noqa
-from hbrip.index import build_index
-from hbrip.extract import extract_bundle
 from hbrip.exporters import supported_types
+from tests.conftest import export_bundle_via_worker
 
 
 def _nodes(n):
@@ -26,10 +25,8 @@ def test_prefab_hierarchy_is_consolidated(samples, tmp_path):
     n_go = sum(1 for o in UnityPy.load(target).objects if o.type.name == "GameObject")
     assert n_go > 100, "fixture should be a large hierarchy"
 
-    db = tmp_path / "i.sqlite"
-    build_index(sorted(src.glob("*.bundle")), db)
     out = tmp_path / "out"
-    extract_bundle(target, str(db), out, set(supported_types()))
+    export_bundle_via_worker(target, out, types=set(supported_types()))
 
     hier = list(out.rglob("*.hierarchy.json"))
     assert hier, "expected at least one consolidated hierarchy file"

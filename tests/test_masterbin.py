@@ -163,17 +163,14 @@ def _find_masterbin(samples):
 
 def test_masterbin_extracts_to_json(samples, tmp_path):
     pytest.importorskip("UnityPy")
-    from hbrip.index import build_index
-    from hbrip.extract import extract_bundle
     from hbrip.exporters import supported_types
+    from tests.conftest import export_bundle_via_worker
     found = _find_masterbin(samples)
     if not found:
         pytest.skip("no MasterBin sample")
     f, path, raw = found
-    db = tmp_path / "i.sqlite"
-    build_index(sorted((samples / "census").glob("*.bundle")), db)
     out = tmp_path / "out"
-    extract_bundle(str(f), str(db), out, set(supported_types()))
+    export_bundle_via_worker(f, out, types=set(supported_types()))
     name = path.split("/")[-1].rsplit(".", 1)[0]
     mbdir = out / "Assets" / "Excel" / "MasterBin"
     # schema-known tables export as field-named .json; unknown ones as decrypted .bin

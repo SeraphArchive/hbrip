@@ -15,7 +15,7 @@ For workflows, dependencies or packaging, read [docs/releasing.md](docs/releasin
 - Run `python check_source.py` and `git diff --check` after editing public files.
 - Use `uv sync --locked --extra dev` and `uv run --locked pytest -q` for Python changes.
 - For packaging changes, run `uv run --locked python build.py` on Windows x64;
-  check the ZIP, checksum, notices and frozen CLI smoke checks.
+  check the ZIPs, checksums, notices and native CLI / frozen worker smoke checks.
 - Report skipped real-input tests separately from passing tests. Local checks do
   not establish a hosted Actions result or compatibility with every game version.
 

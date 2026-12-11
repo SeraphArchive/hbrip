@@ -5,7 +5,6 @@ Supports split native distribution (03 §7):
   * ``worker``: directory-based (onedir) Python UnityPy Worker component with
     ``component.json`` SHA-256 manifest for offline ``hbrip components install``
   * ``split`` (default): builds both ``core`` and ``worker`` archives
-  * ``legacy-onefile``: preserves the original PyInstaller onefile archive
 
 Official release packages target ``windows-x64``; non-Windows hosts build
 matching platform archives with a warning.
@@ -63,15 +62,78 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+_EXCLUDED_NOTICE_DISTS = frozenset({
+    "hbrip",
+    "fmod-toolkit",
+    "pyfmodex",
+    "zhconv",
+    "rich",
+    "psutil",
+    "pytest",
+    "pluggy",
+    "iniconfig",
+    "markdown-it-py",
+    "mdurl",
+})
+
+
+def _norm_dist_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _parse_req_name(req: str) -> tuple[str, bool]:
+    """Return (normalized_name, is_extra_only) for a PEP 508 requirement string."""
+    parts = req.split(";", 1)
+    is_extra = len(parts) > 1 and "extra" in parts[1]
+    head = parts[0].strip()
+    m = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)", head)
+    return (_norm_dist_name(m.group(1)) if m else ""), is_extra
+
+
+def _worker_runtime_dists() -> list[metadata.Distribution]:
+    """Return the transitive runtime distributions bundled into the worker plus PyInstaller."""
+    by_name: dict[str, metadata.Distribution] = {}
+    for dist in metadata.distributions():
+        raw_name = dist.metadata["Name"]
+        if raw_name:
+            by_name[_norm_dist_name(raw_name)] = dist
+
+    selected: dict[str, metadata.Distribution] = {}
+    hbrip_dist = by_name.get("hbrip")
+    if hbrip_dist is not None:
+        queue = [hbrip_dist]
+        seen = {"hbrip"}
+        while queue:
+            cur = queue.pop(0)
+            for req in cur.requires or []:
+                dep_name, is_extra = _parse_req_name(req)
+                if not dep_name or is_extra or dep_name in seen or dep_name in _EXCLUDED_NOTICE_DISTS:
+                    continue
+                seen.add(dep_name)
+                dep_dist = by_name.get(dep_name)
+                if dep_dist is not None:
+                    selected[dep_name] = dep_dist
+                    queue.append(dep_dist)
+    else:
+        # Fallback if package metadata isn't installed editable: include all non-excluded dists
+        for key, dist in by_name.items():
+            if key not in _EXCLUDED_NOTICE_DISTS:
+                selected[key] = dist
+
+    # Include PyInstaller's own notice for the frozen bootloader (without pulling build-only deps).
+    if "pyinstaller" in by_name:
+        selected["pyinstaller"] = by_name["pyinstaller"]
+
+    return sorted(selected.values(), key=lambda d: d.metadata["Name"].lower())
+
+
 def collect_notices(stage: Path):
-    """Include installed distribution notices, including vendored notices."""
+    """Include bundled worker runtime distribution notices, plus PyInstaller and Python."""
     directory = stage / "licenses"
     directory.mkdir(exist_ok=True)
     inventory = []
-    for dist in sorted(metadata.distributions(), key=lambda d: d.metadata["Name"].lower()):
+    for dist in _worker_runtime_dists():
         name = dist.metadata["Name"]
-        if name.lower() == "hbrip":
-            continue
         notices = [p for p in (dist.files or []) if p.name.upper().startswith(
                    ("LICENSE", "COPYING", "NOTICE", "AUTHORS", "PATENTS"))]
         if not any(p.name.upper().startswith(("LICENSE", "COPYING")) for p in notices):
@@ -108,6 +170,61 @@ def collect_notices(stage: Path):
     (directory / "dependencies.json").write_text(json.dumps(inventory, indent=2) + "\n", encoding="utf-8")
 
 
+def collect_rust_notices(stage: Path):
+    """Collect third-party Rust crate license inventory and notices for the native core ZIP."""
+    rustc_out = subprocess.check_output(["rustc", "-vV"], cwd=ROOT, text=True, timeout=15)
+    host_triple = next(
+        (ln.split(":", 1)[1].strip() for ln in rustc_out.splitlines() if ln.startswith("host:")),
+        None,
+    )
+    cmd = [
+        "cargo", "metadata", "--format-version", "1", "--locked", "--offline",
+        "--manifest-path", "rust/Cargo.toml",
+    ]
+    if host_triple:
+        cmd.extend(["--filter-platform", host_triple])
+    meta = json.loads(subprocess.check_output(cmd, cwd=ROOT, text=True, timeout=60))
+    workspace_ids = set(meta.get("workspace_members", []))
+    directory = stage / "licenses"
+    directory.mkdir(exist_ok=True)
+    inventory = []
+    for pkg in sorted(meta.get("packages", []), key=lambda p: (p["name"].lower(), p["version"])):
+        if pkg["id"] in workspace_ids:
+            continue
+        name = pkg["name"]
+        version = pkg["version"]
+        manifest_dir = Path(pkg["manifest_path"]).parent
+        notice_paths = []
+        candidates = []
+        if pkg.get("license_file"):
+            lf = manifest_dir / pkg["license_file"]
+            if lf.is_file():
+                candidates.append(lf)
+        if manifest_dir.is_dir():
+            for child in sorted(manifest_dir.iterdir()):
+                if child.is_file() and child.name.upper().startswith(("LICENSE", "COPYING", "NOTICE")):
+                    if child not in candidates:
+                        candidates.append(child)
+        if candidates:
+            safe_dir = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{name}-{version}")
+            dest = directory / safe_dir
+            dest.mkdir(exist_ok=True)
+            for src in candidates:
+                dst = dest / src.name
+                shutil.copyfile(src, dst)
+                notice_paths.append(dst.relative_to(directory).as_posix())
+        inventory.append({
+            "name": name,
+            "version": version,
+            "license": pkg.get("license"),
+            "repository": pkg.get("repository"),
+            "notices": notice_paths,
+        })
+    (directory / "rust-dependencies.json").write_text(
+        json.dumps(inventory, indent=2) + "\n", encoding="utf-8"
+    )
+
+
 def run_validation():
     """Run Rust tests and release build before pytest so Rust CLI/RPC tests never skip."""
     run("cargo", "test", "--workspace", "--locked", "--manifest-path", "rust/Cargo.toml")
@@ -115,17 +232,17 @@ def run_validation():
     run(sys.executable, "-m", "pytest", "-q", "-ra")
 
 
-def smoke_legacy(executable: Path):
-    for args in (("--help",), ("advanced", "--help"), ("scripts", "--help"),
-                 ("advanced", "make-langpack", "--help")):
-        run(str(executable), *args, stdout=subprocess.DEVNULL, timeout=90)
-    # Exercise bundled UnityPy/native texture decoding and the shipped schema.
-    run(str(executable), "--self-check", timeout=90)
-
-
 def smoke_rust_core(executable: Path, *, cwd: Path | None = None):
     work_dir = cwd or ROOT
-    for args in (("--help",), ("--version",), ("components", "status", "--json"), ("--self-check",)):
+    for args in (
+        ("--help",),
+        ("--version",),
+        ("advanced", "--help"),
+        ("scripts", "--help"),
+        ("advanced", "make-langpack", "--help"),
+        ("components", "status", "--json"),
+        ("--self-check",),
+    ):
         subprocess.run([str(executable), *args], cwd=work_dir, stdout=subprocess.DEVNULL, timeout=15, check=True)
     proc = subprocess.run(
         [str(executable), "--json", "--self-check"],
@@ -144,6 +261,7 @@ def smoke_worker_dir(worker_exe: Path):
     hello_req = json.dumps({"protocol": "1.0", "id": "smoke-1", "method": "hello", "params": {}}) + "\n"
     proc = subprocess.run(
         [str(worker_exe)],
+        cwd=worker_exe.parent,
         input=hello_req,
         text=True,
         capture_output=True,
@@ -154,7 +272,8 @@ def smoke_worker_dir(worker_exe: Path):
     if not lines:
         raise SystemExit(f"Worker smoke check produced no output; stderr={proc.stderr}")
     resp = json.loads(lines[0])
-    if not resp.get("ok") or resp.get("result", {}).get("protocol") != "1.0":
+    result = resp.get("result") or {}
+    if not resp.get("ok") or result.get("protocol") != "1.0" or not result.get("unitypy_version"):
         raise SystemExit(f"Worker smoke check failed: {resp}")
     # Exercise bundled UnityPy/native texture decoding and the shipped schema without loading legacy CLI.
     subprocess.run(
@@ -168,8 +287,8 @@ def smoke_worker_dir(worker_exe: Path):
 def check_frozen_paths(
     executable: Path,
     *,
-    entry_name: str = "entry",
-    own_prefixes: tuple[str, ...] = ("hbrip",),
+    entry_name: str = "worker_entry",
+    own_prefixes: tuple[str, ...] = ("hbrip", "backends"),
 ):
     from PyInstaller.archive.readers import CArchiveReader
 
@@ -183,9 +302,12 @@ def check_frozen_paths(
 
     archive = CArchiveReader(str(executable))
     modules = archive.open_embedded_archive("PYZ.pyz")
-    test_modules = ("Crypto.SelfTest", "fsspec.conftest", "fsspec.tests", "pytest", "_pytest")
-    if any(name == prefix or name.startswith(prefix + ".") for name in modules.toc for prefix in test_modules):
-        raise SystemExit("Development/test-only modules found in frozen archive")
+    forbidden_modules = (
+        "Crypto.SelfTest", "fsspec.conftest", "fsspec.tests", "pytest", "_pytest",
+        "zhconv", "rich", "psutil",
+    )
+    if any(name == prefix or name.startswith(prefix + ".") for name in modules.toc for prefix in forbidden_modules):
+        raise SystemExit("Development/test-only or retired legacy modules found in frozen archive")
     own_modules = [
         name
         for name in modules.toc
@@ -243,8 +365,15 @@ def build_rust_core_package(version: str, destination: Path, platform_tag: str, 
         f"--remap-path-prefix={ROOT.resolve()}=hbrip",
         f"--remap-path-prefix={cargo_home}=cargo",
     ]
-    existing_rustflags = cargo_env.get("RUSTFLAGS", "").strip()
-    cargo_env["RUSTFLAGS"] = " ".join([existing_rustflags, *remap_flags]).strip()
+    existing_encoded = cargo_env.get("CARGO_ENCODED_RUSTFLAGS", "")
+    existing_plain = cargo_env.pop("RUSTFLAGS", "").strip()
+    parts = []
+    if existing_encoded:
+        parts.extend(p for p in existing_encoded.split("\x1f") if p)
+    elif existing_plain:
+        parts.extend(existing_plain.split())
+    parts.extend(remap_flags)
+    cargo_env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(parts)
     run(
         "cargo", "build", "--release", "--locked",
         "--manifest-path", "rust/Cargo.toml",
@@ -264,6 +393,7 @@ def build_rust_core_package(version: str, destination: Path, platform_tag: str, 
         shutil.copy2(hbrip_exe, stage / hbrip_name)
         shutil.copy2(meta_exe, stage / meta_name)
         shutil.copyfile(ROOT / "hbrip" / "masterbin_schema.json", stage / "masterbin_schema.json")
+        collect_rust_notices(stage)
         smoke_rust_core(stage / hbrip_name, cwd=stage)
         subprocess.run(
             [str(stage / meta_name), "--help"],
@@ -314,36 +444,13 @@ def build_worker_component_package(
         return write_zip_with_sha256(stage, archive)
 
 
-def build_legacy_onefile_package(
-    version: str,
-    destination: Path,
-    upx_args: list[str],
-    build_env: dict,
-    platform_tag: str,
-    exe_suffix: str,
-) -> Path:
-    run(sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", *upx_args, "hbrip.spec", env=build_env)
-    executable = ROOT / "dist" / f"hbrip{exe_suffix}"
-    smoke_legacy(executable)
-    check_frozen_paths(executable)
-    archive = destination / f"hbrip-{version}-{platform_tag}.zip"
-    with tempfile.TemporaryDirectory(prefix="hbrip-package-") as temp:
-        stage = Path(temp)
-        for name in ("README.md", "LICENSE"):
-            shutil.copyfile(ROOT / name, stage / name)
-        shutil.copy2(executable, stage / executable.name)
-        collect_notices(stage)
-        scan_stage(stage)
-        return write_zip_with_sha256(stage, archive)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode",
-        choices=["split", "core", "worker", "legacy-onefile"],
+        choices=["split", "core", "worker"],
         default="split",
-        help="Packaging layout: split Rust core + onedir worker (default), core, worker, or legacy-onefile",
+        help="Packaging layout: split Rust core + onedir worker (default), core, or worker",
     )
     parser.add_argument("--skip-tests", action="store_true", help="Local packaging iteration only")
     parser.add_argument("--version", help="Require this release version to match pyproject.toml")
@@ -386,8 +493,6 @@ def main():
         build_rust_core_package(version, destination, platform_tag, exe_suffix)
     if args.mode in ("split", "worker"):
         build_worker_component_package(version, destination, upx_args, build_env, platform_tag, exe_suffix)
-    if args.mode == "legacy-onefile":
-        build_legacy_onefile_package(version, destination, upx_args, build_env, platform_tag, exe_suffix)
 
 
 if __name__ == "__main__":
