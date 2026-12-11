@@ -11,7 +11,7 @@ Releases ship as split Windows x64 archives on [Releases](https://github.com/Ser
    It contains `hbrip.exe`, `hbr-unity-meta.exe` and `masterbin_schema.json`, and
    runs with zero Python installation for fast discovery, catalog ingestion, layered
    SQLite indexing, asset search/metadata, version diffs, MasterBin schema queries,
-   CRIWARE media inspection and the JSON-RPC 2.0 server (`hbrip server`).
+   CRIWARE media inspection and the JSON-RPC 2.0 server (`hbrip serve` / alias `hbrip server`).
 2. For Unity asset previews, selective exports and full batch extraction (`preview`,
    `export`, `unpack`, `scripts`, `images`, `translation`, `advanced`, etc.), also
    download the optional UnityPy worker component

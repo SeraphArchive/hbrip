@@ -237,10 +237,19 @@ def write_zip_with_sha256(stage: Path, archive: Path) -> Path:
 
 
 def build_rust_core_package(version: str, destination: Path, platform_tag: str, exe_suffix: str) -> Path:
+    cargo_env = os.environ.copy()
+    cargo_home = Path(cargo_env.get("CARGO_HOME") or (Path.home() / ".cargo")).resolve()
+    remap_flags = [
+        f"--remap-path-prefix={ROOT.resolve()}=hbrip",
+        f"--remap-path-prefix={cargo_home}=cargo",
+    ]
+    existing_rustflags = cargo_env.get("RUSTFLAGS", "").strip()
+    cargo_env["RUSTFLAGS"] = " ".join([existing_rustflags, *remap_flags]).strip()
     run(
         "cargo", "build", "--release", "--locked",
         "--manifest-path", "rust/Cargo.toml",
         "--bin", "hbrip", "--bin", "hbr-unity-meta",
+        env=cargo_env,
     )
     hbrip_name = f"hbrip{exe_suffix}"
     meta_name = f"hbr-unity-meta{exe_suffix}"
@@ -349,8 +358,14 @@ def main():
             file=sys.stderr,
         )
     version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    rust_version = tomllib.loads((ROOT / "rust" / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+    import hbrip as _hbrip_mod
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:[A-Za-z0-9.-]*)", version):
         parser.error("Unsafe package version")
+    if rust_version != version:
+        parser.error(f"rust/Cargo.toml workspace version ({rust_version}) does not match pyproject.toml ({version})")
+    if _hbrip_mod.__version__ != version:
+        parser.error(f"hbrip.__version__ ({_hbrip_mod.__version__}) does not match pyproject.toml ({version})")
     if args.version is not None and args.version != version:
         parser.error("Release version does not match pyproject.toml")
     upx_args = []

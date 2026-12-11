@@ -39,9 +39,11 @@ uv sync --locked --extra dev
 uv run --locked python build.py
 ```
 
-The package version comes from `pyproject.toml`. Keep `hbrip.__version__` and the
-version smoke assertion aligned when changing it. `--skip-tests` exists for local
-packaging iteration; release candidates must pass the full default suite.
+The package version comes from `pyproject.toml`. Keep `hbrip.__version__`,
+`rust/Cargo.toml` (`[workspace.package].version`), and the version smoke
+assertion aligned when changing it (validated automatically by `build.py`).
+`--skip-tests` exists for local packaging iteration; release candidates must
+pass the full default suite.
 
 ## Compression
 
