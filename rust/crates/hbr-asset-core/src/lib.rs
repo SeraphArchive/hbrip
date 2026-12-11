@@ -4,10 +4,14 @@
 //! (`hbr-asset-server` for Theia / HbrStory Editor), and in-process Rust
 //! consumers (Dencho).
 
+pub mod batch;
 pub mod cdn;
 pub mod components;
 pub mod history;
 pub mod jobs;
+pub mod ledger;
+pub mod presets;
+pub mod report;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
@@ -625,6 +629,7 @@ impl AssetCore {
 
         let opts = L1ScanOptions {
             version_id: req.version_id,
+            standalone_only: false,
             only_bundle_files: only,
             priority_bundle_files: prio,
             limit: req.limit,
@@ -1629,11 +1634,18 @@ impl AssetCore {
                         // Only forward internal_id/path_glob for address-keyed exports; for
                         // whole-bundle (`AssetRef::by_bundle`) exports, `meta.internal_id` is the
                         // Addressables bundle URL/RuntimePath and MUST NOT filter in-bundle objects!
+                        // When internal_id is absent, only pass asset.key as path_glob if it looks
+                        // like a container path or wildcard (bare Addressables labels are not paths).
                         let (effective_glob, effective_iid) = if asset.key.is_some() {
-                            (
-                                meta.internal_id.as_deref().or(asset.key.as_deref()),
-                                meta.internal_id.as_deref(),
-                            )
+                            let iid = meta.internal_id.as_deref();
+                            let key_glob = asset.key.as_deref().filter(|k| {
+                                k.contains('/')
+                                    || k.contains('\\')
+                                    || k.contains('*')
+                                    || k.contains('?')
+                                    || k.contains('[')
+                            });
+                            (iid.or(key_glob), iid)
                         } else {
                             (None, None)
                         };
@@ -2070,6 +2082,30 @@ impl AssetCore {
         let old_doc = unpack_to_value(&fs::read(old_file)?, table, &schema)?;
         let new_doc = unpack_to_value(&fs::read(new_file)?, table, &schema)?;
         Ok(diff_table_docs(table, &old_doc, &new_doc, id_field))
+    }
+
+    /// Invoke the persistent UnityPy Worker's `scan_bundle` fallback for a bundle whose
+    /// header cannot be decoded by the pure-Rust scanner.
+    pub fn scan_bundle_via_worker(
+        &self,
+        bundle_path: &Path,
+    ) -> AssetResult<hbr_unity_meta::BundleScanOutput> {
+        if let Some(root) = coarse_bundle_root(bundle_path) {
+            self.worker.add_allowed_root(root);
+        }
+        let val = self.worker.call(
+            "scan_bundle",
+            serde_json::json!({ "path": bundle_path.to_string_lossy() }),
+            None,
+            None,
+        )?;
+        let scan_val = val
+            .get("scan")
+            .cloned()
+            .ok_or_else(|| AssetError::protocol_mismatch("worker scan_bundle missing 'scan'"))?;
+        serde_json::from_value(scan_val).map_err(|e| {
+            AssetError::protocol_mismatch(format!("invalid worker scan_bundle payload: {e}"))
+        })
     }
 
     pub fn resolve_master_schema_path(&self, explicit: Option<&str>) -> AssetResult<PathBuf> {
@@ -2533,22 +2569,34 @@ fn path_is_within(child_norm: &str, parent_norm: &str) -> bool {
 
 /// Choose a coarse directory root for worker allowlisting (avoid adding one root per `<BundleName>/<Hash>` cache leaf!).
 fn coarse_bundle_root(bundle_path: &Path) -> Option<PathBuf> {
-    let is_unity_cache_data = bundle_path
+    let resolved = if bundle_path.is_absolute() {
+        bundle_path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(bundle_path)
+    } else {
+        bundle_path.to_path_buf()
+    };
+    let is_unity_cache_data = resolved
         .file_name()
         .and_then(|s| s.to_str())
         .map(|s| s == "__data")
         .unwrap_or(false);
     if is_unity_cache_data {
         // `<cache_root>/<BundleName>/<Hash>/__data` -> `<cache_root>`
-        if let Some(root) = bundle_path
+        if let Some(root) = resolved
             .parent()
             .and_then(Path::parent)
             .and_then(Path::parent)
         {
-            return Some(root.to_path_buf());
+            if !root.as_os_str().is_empty() {
+                return Some(root.to_path_buf());
+            }
         }
     }
-    bundle_path.parent().map(Path::to_path_buf)
+    resolved
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
 }
 
 fn infer_game_root_from_sound_dir(sound_dir: &Path) -> Option<PathBuf> {

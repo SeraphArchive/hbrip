@@ -6,7 +6,7 @@
 pub mod lock;
 pub mod schema;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -1413,6 +1413,7 @@ impl AssetIndexDb {
 #[derive(Default)]
 pub struct L1ScanOptions<'a> {
     pub version_id: Option<i64>,
+    pub standalone_only: bool,
     pub only_bundle_files: Option<&'a [String]>,
     pub priority_bundle_files: Option<&'a [String]>,
     pub limit: Option<usize>,
@@ -1461,6 +1462,7 @@ impl AssetIndexDb {
     ) -> AssetResult<L1ScanSummary> {
         let opts = L1ScanOptions {
             version_id,
+            standalone_only: false,
             only_bundle_files,
             priority_bundle_files: None,
             limit,
@@ -1485,68 +1487,126 @@ impl AssetIndexDb {
     ) -> AssetResult<L1ScanSummary> {
         self.ensure_writable()?;
         let initial_latest_vid = self.latest_version_id()?;
-        let vid = match opts.version_id {
-            Some(v) => v,
-            None => initial_latest_vid
-                .ok_or_else(|| AssetError::index_incomplete("no catalog version ingested yet"))?,
+        let vid_opt = if opts.standalone_only {
+            None
+        } else {
+            Some(match opts.version_id {
+                Some(v) => v,
+                None => initial_latest_vid
+                    .ok_or_else(|| AssetError::index_incomplete("no catalog version ingested yet"))?,
+            })
         };
 
         // Candidate tuple: (bundle_id, bundle_file, abs_path, catalog_size)
         let mut candidates: Vec<(i64, String, String, u64)> = Vec::new();
         {
-            let avail_clause = if opts.include_failed {
-                "vb.availability IN ('installed', 'cached', 'fetched', 'load_failed')"
-            } else {
-                "vb.availability IN ('installed', 'cached', 'fetched')"
-            };
-            let sql = format!(
-                "SELECT vb.bundle_id, vb.bundle_file,
-                        (SELECT lf.abs_path FROM local_file lf
-                         WHERE lf.bundle_id = vb.bundle_id
-                           AND lf.relative_path NOT LIKE 'Sound/%'
-                           AND lf.relative_path NOT LIKE 'persistent/Sound/%'
-                         ORDER BY CASE lf.source WHEN 'install' THEN 0 WHEN 'cache' THEN 1 ELSE 2 END
-                         LIMIT 1) AS abs_path,
-                        b.status, b.parser_revision, b.size
-                 FROM version_bundle vb
-                 JOIN bundle b ON b.id = vb.bundle_id
-                 WHERE vb.version_id = ?1
-                   AND {avail_clause}
-                 ORDER BY vb.bundle_id ASC"
-            );
-            let mut stmt = self.conn.prepare(&sql).map_err(map_sql_err)?;
-            let rows = stmt
-                .query_map(params![vid], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, i64>(4)?,
-                        r.get::<_, i64>(5)?,
-                    ))
-                })
-                .map_err(map_sql_err)?;
-
             let filter_set: Option<HashSet<&str>> = opts
                 .only_bundle_files
                 .map(|list| list.iter().map(String::as_str).collect());
 
-            for row in rows {
-                let (bid, bfile, abs_path, status, rev, cat_sz) = row.map_err(map_sql_err)?;
-                if let Some(fset) = &filter_set {
-                    if !fset.contains(bfile.as_str()) {
+            if let Some(vid) = vid_opt {
+                let avail_clause = if opts.include_failed {
+                    "vb.availability IN ('installed', 'cached', 'fetched', 'load_failed')"
+                } else {
+                    "vb.availability IN ('installed', 'cached', 'fetched')"
+                };
+                let sql = format!(
+                    "SELECT vb.bundle_id, vb.bundle_file,
+                            (SELECT lf.abs_path FROM local_file lf
+                             WHERE lf.bundle_id = vb.bundle_id
+                               AND lf.relative_path NOT LIKE 'Sound/%'
+                               AND lf.relative_path NOT LIKE 'persistent/Sound/%'
+                             ORDER BY CASE lf.source WHEN 'install' THEN 0 WHEN 'cache' THEN 1 ELSE 2 END
+                             LIMIT 1) AS abs_path,
+                            b.status, b.parser_revision, b.size
+                     FROM version_bundle vb
+                     JOIN bundle b ON b.id = vb.bundle_id
+                     WHERE vb.version_id = ?1
+                       AND {avail_clause}
+                     ORDER BY vb.bundle_id ASC"
+                );
+                let mut stmt = self.conn.prepare(&sql).map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map(params![vid], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, i64>(5)?,
+                        ))
+                    })
+                    .map_err(map_sql_err)?;
+
+                for row in rows {
+                    let (bid, bfile, abs_path, status, rev, cat_sz) = row.map_err(map_sql_err)?;
+                    if let Some(fset) = &filter_set {
+                        if !fset.contains(bfile.as_str()) {
+                            continue;
+                        }
+                    }
+                    if status == "indexed" && rev == L1_PARSER_REVISION {
                         continue;
                     }
+                    if !opts.include_failed && status == "failed" {
+                        continue;
+                    }
+                    if let Some(p) = abs_path {
+                        candidates.push((bid, bfile, p, cat_sz.max(0) as u64));
+                    }
                 }
-                if status == "indexed" && rev == L1_PARSER_REVISION {
-                    continue;
-                }
-                if !opts.include_failed && status == "failed" {
-                    continue;
-                }
-                if let Some(p) = abs_path {
-                    candidates.push((bid, bfile, p, cat_sz.max(0) as u64));
+            } else {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT b.id, b.bundle_name,
+                                (SELECT lf.abs_path FROM local_file lf
+                                 WHERE lf.bundle_id = b.id
+                                   AND lf.relative_path NOT LIKE 'Sound/%'
+                                   AND lf.relative_path NOT LIKE 'persistent/Sound/%'
+                                 ORDER BY CASE lf.source WHEN 'install' THEN 0 WHEN 'cache' THEN 1 ELSE 2 END
+                                 LIMIT 1) AS abs_path,
+                                b.status, b.parser_revision, b.size
+                         FROM bundle b
+                         WHERE EXISTS (
+                             SELECT 1 FROM local_file lf
+                             WHERE lf.bundle_id = b.id
+                               AND lf.relative_path NOT LIKE 'Sound/%'
+                               AND lf.relative_path NOT LIKE 'persistent/Sound/%'
+                         )
+                         ORDER BY b.id ASC",
+                    )
+                    .map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, i64>(5)?,
+                        ))
+                    })
+                    .map_err(map_sql_err)?;
+
+                for row in rows {
+                    let (bid, bfile, abs_path, status, rev, cat_sz) = row.map_err(map_sql_err)?;
+                    if let Some(fset) = &filter_set {
+                        if !fset.contains(bfile.as_str()) {
+                            continue;
+                        }
+                    }
+                    if status == "indexed" && rev == L1_PARSER_REVISION {
+                        continue;
+                    }
+                    if !opts.include_failed && status == "failed" {
+                        continue;
+                    }
+                    if let Some(p) = abs_path {
+                        candidates.push((bid, bfile, p, cat_sz.max(0) as u64));
+                    }
                 }
             }
         }
@@ -1704,7 +1764,7 @@ impl AssetIndexDb {
                             summary.failed += 1;
                             if let Err(e) = self.record_l1_error(
                                 bid,
-                                Some(vid),
+                                vid_opt,
                                 "file_missing",
                                 &format!("bundle file not found: {abs_path}"),
                                 false,
@@ -1748,7 +1808,7 @@ impl AssetIndexDb {
                                             summary.failed += 1;
                                             if let Err(e) = self.record_l1_error(
                                                 bid,
-                                                Some(vid),
+                                                vid_opt,
                                                 "file_missing",
                                                 &format!("bundle vanished before fallback: {abs_path}"),
                                                 false,
@@ -1800,7 +1860,7 @@ impl AssetIndexDb {
                                                 );
                                                 self.record_l1_error(
                                                     bid,
-                                                    Some(vid),
+                                                    vid_opt,
                                                     err.code(),
                                                     &format!("{err}; fallback failed: {fb_err}"),
                                                     mark_lf,
@@ -1811,7 +1871,7 @@ impl AssetIndexDb {
                                         summary.unsupported += 1;
                                         self.record_l1_error(
                                             bid,
-                                            Some(vid),
+                                            vid_opt,
                                             err.code(),
                                             &err.to_string(),
                                             false,
@@ -1821,7 +1881,7 @@ impl AssetIndexDb {
                                     summary.failed += 1;
                                     self.record_l1_error(
                                         bid,
-                                        Some(vid),
+                                        vid_opt,
                                         err.code(),
                                         &err.to_string(),
                                         true,
@@ -1872,23 +1932,38 @@ impl AssetIndexDb {
         }
         work_res?;
 
-        let remaining: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM version_bundle vb
-                 JOIN bundle b ON b.id = vb.bundle_id
-                 WHERE vb.version_id = ?1
-                   AND vb.availability IN ('installed', 'cached', 'fetched')
-                   AND b.status IN ('pending', 'stale')
-                   AND EXISTS (
-                       SELECT 1 FROM local_file lf
-                       WHERE lf.bundle_id = vb.bundle_id
-                         AND NOT (lf.relative_path LIKE 'Sound/%' OR lf.relative_path LIKE 'persistent/Sound/%')
-                   )",
-                params![vid],
-                |r| r.get(0),
-            )
-            .map_err(map_sql_err)?;
+        let remaining: i64 = if let Some(vid) = vid_opt {
+            self.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM version_bundle vb
+                     JOIN bundle b ON b.id = vb.bundle_id
+                     WHERE vb.version_id = ?1
+                       AND vb.availability IN ('installed', 'cached', 'fetched')
+                       AND b.status IN ('pending', 'stale')
+                       AND EXISTS (
+                           SELECT 1 FROM local_file lf
+                           WHERE lf.bundle_id = vb.bundle_id
+                             AND NOT (lf.relative_path LIKE 'Sound/%' OR lf.relative_path LIKE 'persistent/Sound/%')
+                       )",
+                    params![vid],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)?
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM bundle b
+                     WHERE b.status IN ('pending', 'stale')
+                       AND EXISTS (
+                           SELECT 1 FROM local_file lf
+                           WHERE lf.bundle_id = b.id
+                             AND NOT (lf.relative_path LIKE 'Sound/%' OR lf.relative_path LIKE 'persistent/Sound/%')
+                       )",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)?
+        };
         summary.pending_remaining = remaining.max(0) as usize;
         Ok(summary)
     }
@@ -4631,6 +4706,505 @@ impl AssetIndexDb {
             .optional()
             .map_err(map_sql_err)
     }
+
+    /// Register a list of standalone on-disk Unity bundle files (without a `catalog.bin`)
+    /// so `scan_l1_pending_advanced(standalone_only: true)` can scan them incrementally using
+    /// `(path, size, mtime_ns)` as the content identity. Does NOT insert a synthetic `version`
+    /// row (so it never shadows L0 catalog versions or tricks `extract --address`).
+    pub fn register_standalone_bundles(
+        &mut self,
+        installation_id: &str,
+        bundle_paths: &[PathBuf],
+        _catalog_hash: Option<&str>,
+    ) -> AssetResult<usize> {
+        self.ensure_writable()?;
+        let now = utc_now_iso();
+        let tx = self.conn.transaction().map_err(map_sql_err)?;
+
+        let mut registered = 0usize;
+        for p in bundle_paths {
+            let Some((sz, mtime_ns)) = file_stamp(p) else {
+                continue;
+            };
+            let abs = p.to_string_lossy().into_owned();
+            let norm_id = abs.replace('\\', "/");
+            let mut h = Sha256::new();
+            h.update(b"standalone:");
+            h.update(norm_id.as_bytes());
+            h.update(b":");
+            h.update(sz.to_le_bytes());
+            h.update(b":");
+            h.update(mtime_ns.to_le_bytes());
+            let ident = h.finalize().to_vec();
+            let bid_label = hbr_unity_meta::discovery::bundle_id(p);
+
+            let existing_bid: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM bundle WHERE identity = ?1",
+                    params![ident],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?;
+            let bundle_id = if let Some(id) = existing_bid {
+                id
+            } else {
+                tx.execute(
+                    "INSERT INTO bundle(identity, bundle_name, size, crc, status, parser_revision, updated_at)
+                     VALUES(?1, ?2, ?3, 0, 'pending', 0, ?4)",
+                    params![ident, bid_label, sz as i64, now],
+                )
+                .map_err(map_sql_err)?;
+                tx.last_insert_rowid()
+            };
+
+            // Remove stale local_file rows for the same path pointing at an older identity
+            tx.execute(
+                "DELETE FROM local_file WHERE installation_id = ?1 AND abs_path = ?2 AND bundle_id != ?3",
+                params![installation_id, abs, bundle_id],
+            )
+            .map_err(map_sql_err)?;
+
+            tx.execute(
+                "INSERT INTO local_file(installation_id, bundle_id, source, relative_path, abs_path, size, mtime_ns)
+                 VALUES(?1, ?2, 'install', ?3, ?4, ?5, ?6)
+                 ON CONFLICT(installation_id, bundle_id, source) DO UPDATE SET
+                     relative_path = excluded.relative_path,
+                     abs_path = excluded.abs_path,
+                     size = excluded.size,
+                     mtime_ns = excluded.mtime_ns",
+                params![installation_id, bundle_id, bid_label, abs, sz as i64, mtime_ns as i64],
+            )
+            .map_err(map_sql_err)?;
+            registered += 1;
+        }
+
+        tx.commit().map_err(map_sql_err)?;
+        Ok(registered)
+    }
+
+    fn preferred_local_path_for_bundle(&self, bundle_id: i64) -> AssetResult<Option<PathBuf>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT abs_path FROM local_file
+                 WHERE bundle_id = ?1
+                   AND relative_path NOT LIKE 'Sound/%'
+                   AND relative_path NOT LIKE 'persistent/Sound/%'
+                 ORDER BY CASE source WHEN 'install' THEN 0 WHEN 'cache' THEN 1 WHEN 'fetched' THEN 2 ELSE 3 END, id ASC",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(params![bundle_id], |r| r.get::<_, String>(0))
+            .map_err(map_sql_err)?;
+        for item in rows {
+            let pb = PathBuf::from(item.map_err(map_sql_err)?);
+            if pb.is_file() {
+                return Ok(Some(pb));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Query distinct existing local bundle paths containing objects matching optional Unity
+    /// `types` and/or case-insensitive container path glob (mirrors Python `Index.bundles_for`).
+    pub fn local_bundles_for_types_or_glob(
+        &self,
+        types: Option<&[String]>,
+        container_glob: Option<&str>,
+    ) -> AssetResult<Vec<PathBuf>> {
+        let mut class_ids: Option<HashSet<i32>> = None;
+        if let Some(tlist) = types {
+            if !tlist.is_empty() {
+                let mut set = HashSet::new();
+                for tname in tlist {
+                    if let Some(cid) = class_name_to_id(tname) {
+                        set.insert(cid);
+                    }
+                    let db_cid: Option<i32> = self
+                        .conn
+                        .query_row(
+                            "SELECT class_id FROM type_dict WHERE lower(name) = lower(?1) LIMIT 1",
+                            params![tname],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(map_sql_err)?;
+                    if let Some(cid) = db_cid {
+                        set.insert(cid);
+                    }
+                }
+                if set.is_empty() {
+                    return Ok(Vec::new());
+                }
+                class_ids = Some(set);
+            }
+        }
+
+        let norm_glob = container_glob.map(|g| g.replace('\\', "/").to_ascii_lowercase());
+        let mut matched_bids: BTreeSet<i64> = BTreeSet::new();
+
+        if let Some(g) = norm_glob {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT DISTINCT sf.bundle_id, cm.container_path, o.class_id
+                     FROM container_mapping cm
+                     JOIN serialized_file sf ON sf.id = cm.file_id
+                     LEFT JOIN object o ON o.file_id = cm.file_id
+                                        AND o.path_id = cm.target_path_id
+                                        AND cm.target_file_ref = 0",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<i32>>(2)?,
+                    ))
+                })
+                .map_err(map_sql_err)?;
+            for item in rows {
+                let (bid, cpath, cid_opt) = item.map_err(map_sql_err)?;
+                let clow = cpath.replace('\\', "/").to_ascii_lowercase();
+                if !fnmatch_ci(&g, &clow) {
+                    continue;
+                }
+                if let Some(cids) = &class_ids {
+                    if let Some(cid) = cid_opt {
+                        if !cids.contains(&cid) {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                matched_bids.insert(bid);
+            }
+        } else if let Some(cids) = class_ids {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT DISTINCT sf.bundle_id, o.class_id
+                     FROM object o
+                     JOIN serialized_file sf ON sf.id = o.file_id",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i32>(1)?)))
+                .map_err(map_sql_err)?;
+            for item in rows {
+                let (bid, cid) = item.map_err(map_sql_err)?;
+                if cids.contains(&cid) {
+                    matched_bids.insert(bid);
+                }
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT DISTINCT bundle_id FROM local_file")
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, i64>(0))
+                .map_err(map_sql_err)?;
+            for item in rows {
+                matched_bids.insert(item.map_err(map_sql_err)?);
+            }
+        }
+
+        let mut out_set: BTreeSet<PathBuf> = BTreeSet::new();
+        for bid in matched_bids {
+            if let Some(pb) = self.preferred_local_path_for_bundle(bid)? {
+                out_set.insert(pb);
+            }
+        }
+        Ok(out_set.into_iter().collect())
+    }
+
+    /// Query distinct existing local bundle paths owning (and depended on by) catalog addresses
+    /// matching exact `keys` and/or case-insensitive `glob` (mirrors `AssetIndexDB.bundles_for_addresses`).
+    pub fn local_bundles_for_addresses(
+        &self,
+        keys: Option<&[String]>,
+        glob: Option<&str>,
+    ) -> AssetResult<Vec<PathBuf>> {
+        let Some(vid) = self.latest_version_id()? else {
+            return Ok(Vec::new());
+        };
+        let key_set: Option<HashSet<String>> = keys.and_then(|ks| {
+            if ks.is_empty() {
+                None
+            } else {
+                Some(ks.iter().map(|s| s.to_ascii_lowercase()).collect())
+            }
+        });
+        let glob_low = glob.map(|g| g.replace('\\', "/").to_ascii_lowercase());
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT aa.key, aa.owner_bundle_id
+                 FROM asset_address aa
+                 WHERE aa.version_id = ?1 AND aa.owner_bundle_id IS NOT NULL",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(params![vid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(map_sql_err)?;
+        let mut owner_bids: BTreeSet<i64> = BTreeSet::new();
+        for item in rows {
+            let (k, owner_bid) = item.map_err(map_sql_err)?;
+            let klow = k.replace('\\', "/").to_ascii_lowercase();
+            let mut matched = false;
+            if let Some(ks) = &key_set {
+                if ks.contains(&klow) {
+                    matched = true;
+                }
+            }
+            if let Some(g) = &glob_low {
+                if fnmatch_ci(g, &klow) {
+                    matched = true;
+                }
+            }
+            if key_set.is_none() && glob_low.is_none() {
+                matched = true;
+            }
+            if matched {
+                owner_bids.insert(owner_bid);
+            }
+        }
+
+        // Union dependency bundles for all matched owner bundles (mirrors Python bundles_for_addresses)
+        let mut all_bids = owner_bids.clone();
+        let mut dep_stmt = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT dep_bundle_id FROM dependency
+                 WHERE version_id = ?1 AND owner_bundle_id = ?2",
+            )
+            .map_err(map_sql_err)?;
+        for obid in &owner_bids {
+            let drows = dep_stmt
+                .query_map(params![vid, obid], |r| r.get::<_, i64>(0))
+                .map_err(map_sql_err)?;
+            for ditem in drows {
+                all_bids.insert(ditem.map_err(map_sql_err)?);
+            }
+        }
+
+        let mut out = BTreeSet::new();
+        for bid in all_bids {
+            if let Some(pb) = self.preferred_local_path_for_bundle(bid)? {
+                out.insert(pb);
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    /// Return all `(container_path, abs_path)` pairs from indexed local bundles (one preferred
+    /// local file per `bundle_id`; used by preset index-backend fallback).
+    pub fn local_containers_by_bundle(&self) -> AssetResult<Vec<(String, PathBuf)>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT cm.container_path, sf.bundle_id
+                 FROM container_mapping cm
+                 JOIN serialized_file sf ON sf.id = cm.file_id",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(map_sql_err)?;
+        let mut path_cache: HashMap<i64, Option<PathBuf>> = HashMap::new();
+        let mut out = Vec::new();
+        for item in rows {
+            let (cpath, bid) = item.map_err(map_sql_err)?;
+            let cached = match path_cache.get(&bid) {
+                Some(v) => v.clone(),
+                None => {
+                    let resolved = self.preferred_local_path_for_bundle(bid)?;
+                    path_cache.insert(bid, resolved.clone());
+                    resolved
+                }
+            };
+            if let Some(pb) = cached {
+                out.push((cpath, pb));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolve transitive dependency bundle paths (L0 `dependency` + L1 `external_ref` CABs)
+    /// for a local bundle file path, capped at `max_bundles` (mirrors Python `BundleLoader`).
+    /// Returns `(dep_paths_excluding_self, closure_truncated)`.
+    pub fn resolve_local_bundle_closure(
+        &self,
+        target_path: &Path,
+        max_bundles: usize,
+    ) -> AssetResult<(Vec<PathBuf>, bool)> {
+        let abs = target_path.to_string_lossy().into_owned();
+        let fname = target_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let norm_suffix = format!("/{fname}");
+        let latest_vid = self.latest_version_id()?;
+
+        let mut bid_opt: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT lf.bundle_id FROM local_file lf
+                 WHERE lf.abs_path = ?1
+                    OR lf.relative_path = ?2
+                    OR lf.relative_path LIKE '%' || ?3
+                 ORDER BY CASE
+                     WHEN lf.abs_path = ?1 THEN 0
+                     WHEN lf.relative_path = ?2 THEN 1
+                     ELSE 2
+                 END
+                 LIMIT 1",
+                params![abs, fname, norm_suffix],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+
+        if bid_opt.is_none() {
+            if let Some(vid) = latest_vid {
+                bid_opt = self
+                    .conn
+                    .query_row(
+                        "SELECT bundle_id FROM version_bundle
+                         WHERE version_id = ?1 AND bundle_file = ?2
+                         LIMIT 1",
+                        params![vid, fname],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(map_sql_err)?;
+            }
+        }
+
+        let Some(root_bid) = bid_opt else {
+            return Ok((Vec::new(), false));
+        };
+
+        let cap = max_bundles.max(1);
+        let mut visited: HashSet<i64> = HashSet::new();
+        visited.insert(root_bid);
+        let mut queue: VecDeque<i64> = VecDeque::new();
+        queue.push_back(root_bid);
+        let mut dep_paths: Vec<PathBuf> = Vec::new();
+        let mut truncated = false;
+
+        let mut l0_stmt = self
+            .conn
+            .prepare(
+                "SELECT dep_bundle_id FROM dependency
+                 WHERE version_id = ?1 AND owner_bundle_id = ?2",
+            )
+            .map_err(map_sql_err)?;
+        let mut l1_stmt = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT sf_target.bundle_id
+                 FROM serialized_file sf_src
+                 JOIN external_ref er ON er.file_id = sf_src.id
+                 JOIN serialized_file sf_target
+                   ON sf_target.internal_name = er.cab COLLATE NOCASE
+                 WHERE sf_src.bundle_id = ?1 AND er.cab IS NOT NULL AND er.cab != ''",
+            )
+            .map_err(map_sql_err)?;
+
+        while let Some(cur) = queue.pop_front() {
+            let mut next_ids: Vec<i64> = Vec::new();
+            if let Some(vid) = latest_vid {
+                let rows = l0_stmt
+                    .query_map(params![vid, cur], |r| r.get::<_, i64>(0))
+                    .map_err(map_sql_err)?;
+                for item in rows {
+                    next_ids.push(item.map_err(map_sql_err)?);
+                }
+            }
+            let l1_rows = l1_stmt
+                .query_map(params![cur], |r| r.get::<_, i64>(0))
+                .map_err(map_sql_err)?;
+            for item in l1_rows {
+                next_ids.push(item.map_err(map_sql_err)?);
+            }
+
+            for dep_id in next_ids {
+                if !visited.insert(dep_id) {
+                    continue;
+                }
+                if let Some(pb) = self.preferred_local_path_for_bundle(dep_id)? {
+                    if pb != target_path {
+                        // Only count loaded on-disk bundles (target + dep_paths) against cap
+                        if 1 + dep_paths.len() >= cap {
+                            truncated = true;
+                            break;
+                        }
+                        dep_paths.push(pb);
+                        queue.push_back(dep_id);
+                    }
+                }
+            }
+            if truncated {
+                break;
+            }
+        }
+
+        Ok((dep_paths, truncated))
+    }
+}
+
+fn fnmatch_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    fn rec(p: &[char], t: &[char], pi: usize, ti: usize) -> bool {
+        let mut pi = pi;
+        let mut ti = ti;
+        while pi < p.len() {
+            match p[pi] {
+                '*' => {
+                    while pi < p.len() && p[pi] == '*' {
+                        pi += 1;
+                    }
+                    if pi == p.len() {
+                        return true;
+                    }
+                    for k in ti..=t.len() {
+                        if rec(p, t, pi, k) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                '?' => {
+                    if ti >= t.len() {
+                        return false;
+                    }
+                    pi += 1;
+                    ti += 1;
+                }
+                c => {
+                    if ti >= t.len() || t[ti] != c {
+                        return false;
+                    }
+                    pi += 1;
+                    ti += 1;
+                }
+            }
+        }
+        ti == t.len()
+    }
+    rec(&p, &t, 0, 0)
 }
 
 fn escape_like(s: &str) -> String {

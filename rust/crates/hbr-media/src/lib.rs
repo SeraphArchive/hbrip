@@ -2,6 +2,8 @@
 //! ACB/AWB `StreamAwbHash` <-> MD5 pairing, USM header metadata & de-masking/IVF demuxing,
 //! and optional `vgmstream-cli`/`ffmpeg`/`ffprobe` discovery and on-demand transcoding.
 
+pub mod mediacat;
+
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};

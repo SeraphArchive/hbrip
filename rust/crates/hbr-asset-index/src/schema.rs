@@ -301,6 +301,7 @@ pub fn class_name_to_id(name: &str) -> Option<i32> {
         "Animator" => Some(95),
         "Light" => Some(108),
         "MonoBehaviour" => Some(114),
+        "ScriptableObject" => Some(114),
         "MonoScript" => Some(115),
         "Font" => Some(128),
         "SkinnedMeshRenderer" => Some(137),
