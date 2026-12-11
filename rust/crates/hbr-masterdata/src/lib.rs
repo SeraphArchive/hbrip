@@ -114,6 +114,35 @@ impl MasterSchema {
     pub fn has_table(&self, name: &str) -> bool {
         self.classes.contains_key(&table_type(name))
     }
+
+    pub fn get_class(&self, name: &str) -> Option<&ClassSchema> {
+        self.classes.get(name)
+    }
+}
+
+/// JavaScript `Number.MAX_SAFE_INTEGER` (`2^53 - 1`).
+pub const JS_MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
+/// JavaScript `Number.MIN_SAFE_INTEGER` (`-(2^53 - 1)`).
+pub const JS_MIN_SAFE_INT: i64 = -9_007_199_254_740_991;
+
+/// Serialize `i64` as a JSON number within JS safe integer range (`[-(2^53-1), 2^53-1]`),
+/// or as a lossless decimal string when outside that range.
+pub fn i64_to_json_value(v: i64) -> Value {
+    if (JS_MIN_SAFE_INT..=JS_MAX_SAFE_INT).contains(&v) {
+        Value::from(v)
+    } else {
+        Value::String(v.to_string())
+    }
+}
+
+/// Serialize `u64` as a JSON number within JS safe integer range (`0..=2^53-1`),
+/// or as a lossless decimal string when exceeding `2^53 - 1`.
+pub fn u64_to_json_value(v: u64) -> Value {
+    if v <= JS_MAX_SAFE_INT as u64 {
+        Value::from(v)
+    } else {
+        Value::String(v.to_string())
+    }
 }
 
 pub fn table_type(name: &str) -> String {
@@ -179,6 +208,16 @@ pub fn unpack_memorypack(raw: &[u8]) -> AssetResult<Vec<u8>> {
     dec.read_to_end(&mut out)
         .map_err(|e| AssetError::unsupported(format!("MasterBin inner brotli failed: {e}")))?;
     Ok(out)
+}
+
+/// Best-effort MasterBin decrypt matching `hbrip/masterbin.py` `unpack_payload`:
+/// tries full MemoryPack decrypt (`OUTER` + `INNER`), falling back to `OUTER`-only
+/// for legacy FlatBuffers tables (e.g. `MasterDailyStamina`).
+pub fn unpack_payload(raw: &[u8]) -> AssetResult<Vec<u8>> {
+    match unpack_memorypack(raw) {
+        Ok(bytes) => Ok(bytes),
+        Err(_) => unpack_outer(raw),
+    }
 }
 
 pub fn unpack_to_value(raw: &[u8], table: &str, schema: &MasterSchema) -> AssetResult<Value> {
@@ -324,8 +363,8 @@ impl<'a> MpReader<'a> {
         match t {
             "string" => self.read_string(),
             "bool" => Ok(Value::Bool(self.u8()? != 0)),
-            "long" => Ok(Value::from(self.i64()?)),
-            "ulong" => Ok(Value::from(self.u64()?)),
+            "long" => Ok(i64_to_json_value(self.i64()?)),
+            "ulong" => Ok(u64_to_json_value(self.u64()?)),
             "int" => Ok(Value::from(self.i32()?)),
             "uint" => Ok(Value::from(self.u32()?)),
             "short" => Ok(Value::from(self.i16()?)),
@@ -683,5 +722,147 @@ mod tests {
         assert_eq!(diff.changed.len(), 1);
         assert_eq!(diff.changed[0].id, "1");
         assert_eq!(diff.changed[0].changed_fields, vec!["hp"]);
+    }
+
+    #[test]
+    fn safe_64bit_integer_serialization_bounds() {
+        assert_eq!(i64_to_json_value(0), Value::from(0i64));
+        assert_eq!(
+            i64_to_json_value(JS_MAX_SAFE_INT),
+            Value::from(JS_MAX_SAFE_INT)
+        );
+        assert_eq!(
+            i64_to_json_value(JS_MIN_SAFE_INT),
+            Value::from(JS_MIN_SAFE_INT)
+        );
+        assert_eq!(
+            i64_to_json_value(JS_MAX_SAFE_INT + 1),
+            Value::String("9007199254740992".to_string())
+        );
+        assert_eq!(
+            i64_to_json_value(JS_MIN_SAFE_INT - 1),
+            Value::String("-9007199254740992".to_string())
+        );
+        assert_eq!(
+            i64_to_json_value(i64::MAX),
+            Value::String(i64::MAX.to_string())
+        );
+        assert_eq!(
+            i64_to_json_value(i64::MIN),
+            Value::String(i64::MIN.to_string())
+        );
+
+        assert_eq!(
+            u64_to_json_value(JS_MAX_SAFE_INT as u64),
+            Value::from(JS_MAX_SAFE_INT as u64)
+        );
+        assert_eq!(
+            u64_to_json_value(JS_MAX_SAFE_INT as u64 + 1),
+            Value::String("9007199254740992".to_string())
+        );
+        assert_eq!(
+            u64_to_json_value(u64::MAX),
+            Value::String(u64::MAX.to_string())
+        );
+
+        // Verify through MemoryPack reader for both long and ulong fields
+        let schema_json = serde_json::json!({
+            "classes": {
+                "BigIntRow": {
+                    "gen": "Object",
+                    "fields": [
+                        ["safeLong", "long"],
+                        ["unsafeLong", "long"],
+                        ["negUnsafeLong", "long"],
+                        ["safeUlong", "ulong"],
+                        ["unsafeUlong", "ulong"]
+                    ]
+                }
+            },
+            "enums": []
+        });
+        let schema = MasterSchema::from_bytes(schema_json.to_string().as_bytes()).unwrap();
+        let mut mp = vec![5u8]; // 5 fields
+        mp.extend_from_slice(&42i64.to_le_bytes());
+        mp.extend_from_slice(&(JS_MAX_SAFE_INT + 100).to_le_bytes());
+        mp.extend_from_slice(&(JS_MIN_SAFE_INT - 100).to_le_bytes());
+        mp.extend_from_slice(&123u64.to_le_bytes());
+        mp.extend_from_slice(&u64::MAX.to_le_bytes());
+
+        let decoded = decode_memorypack(&mp, "BigIntRow", &schema).unwrap();
+        assert_eq!(decoded["safeLong"], Value::from(42));
+        assert_eq!(
+            decoded["unsafeLong"],
+            Value::String((JS_MAX_SAFE_INT + 100).to_string())
+        );
+        assert_eq!(
+            decoded["negUnsafeLong"],
+            Value::String((JS_MIN_SAFE_INT - 100).to_string())
+        );
+        assert_eq!(decoded["safeUlong"], Value::from(123));
+        assert_eq!(decoded["unsafeUlong"], Value::String(u64::MAX.to_string()));
+    }
+
+    #[test]
+    fn real_masterbin_fixtures_decode_identically() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..");
+        let schema_path = repo_root.join("hbrip").join("masterbin_schema.json");
+        let fixtures_dir = repo_root.join("tests").join("fixtures").join("masterbin");
+        if !schema_path.is_file() || !fixtures_dir.is_dir() {
+            return;
+        }
+        let schema = MasterSchema::from_file(&schema_path).unwrap();
+
+        let octo = unpack_to_value(
+            &fs::read(fixtures_dir.join("MasterOctopusHuntingEnemy.bytes")).unwrap(),
+            "MasterOctopusHuntingEnemy",
+            &schema,
+        )
+        .unwrap();
+        let rows = extract_rows(&octo);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["id"], 279000001);
+        assert_eq!(rows[0]["label"], "OctopusHuntingEnemySmall");
+        assert_eq!(rows[2]["label"], "OctopusHuntingEnemyLarge");
+
+        let music = unpack_to_value(
+            &fs::read(fixtures_dir.join("MasterLiveMusic.bytes")).unwrap(),
+            "MasterLiveMusic",
+            &schema,
+        )
+        .unwrap();
+        let m0 = &extract_rows(&music)[0];
+        assert_eq!(m0["name"], "Burn My Soul");
+        assert_eq!(m0["vocal"], "She is Legend");
+        assert_eq!(m0["bpm"], 180);
+
+        let deck = unpack_to_value(
+            &fs::read(fixtures_dir.join("MasterCustomDeck.bytes")).unwrap(),
+            "MasterCustomDeck",
+            &schema,
+        )
+        .unwrap();
+        let d0 = &extract_rows(&deck)[0];
+        assert_eq!(
+            d0["skillLabels"],
+            serde_json::json!(["MTsukishiroSkill01", "MTsukishiroSkill04", "MTsukishiroSkill51"])
+        );
+        assert!(d0["passiveSkillLabels"].is_null());
+
+        let acc = unpack_to_value(
+            &fs::read(fixtures_dir.join("MasterAccessoryLevel.bytes")).unwrap(),
+            "MasterAccessoryLevel",
+            &schema,
+        )
+        .unwrap();
+        assert_eq!(acc, serde_json::json!({"items": []}));
+
+        let daily_raw = fs::read(fixtures_dir.join("MasterDailyStamina.bytes")).unwrap();
+        assert!(unpack_memorypack(&daily_raw).is_err());
+        let daily_plain = unpack_payload(&daily_raw).unwrap();
+        assert_eq!(daily_plain, unpack_outer(&daily_raw).unwrap());
     }
 }
