@@ -8,6 +8,19 @@ use base64::Engine;
 use hbr_asset_types::{AssetError, AssetResult};
 use serde::{Deserialize, Serialize};
 
+pub mod langpack;
+pub mod zh_convert;
+
+pub use langpack::{
+    align_lua_tokens, base_lua_files, base_lua_path, build_langpack, build_pair_map,
+    build_text_template, copy_asset, extract_langpack_lua_strings, fill_text, find_font_config,
+    find_image_config, overlay_files, read_font_config, read_image_config, read_overlay,
+    resolve_source_asset, resolve_source_font, LangpackAssetReport, LangpackBuildRequest,
+    LangpackBuildSummary, LangpackFontEntry, LangpackImageEntry, LangpackPairStats,
+    LangpackTextReport,
+};
+pub use zh_convert::to_simplified_chinese;
+
 type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
 
