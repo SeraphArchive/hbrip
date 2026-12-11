@@ -1,6 +1,14 @@
 //! Pure-Rust Heaven Burns Red MasterBin decryption (OUTER AES-256-CBC/GZip +
 //! INNER AES-256-CBC/Brotli), MemoryPack schema-driven deserialization,
-//! structured querying (filter/cursor/limit/JSON/CSV), and semantic table diff.
+//! schema generation from Il2CppDumper `dump.cs`, structured querying
+//! (filter/cursor/limit/JSON/CSV), and semantic table diff.
+
+pub mod schema_gen;
+pub use schema_gen::{
+    build_schema_from_dumpcs, build_schema_from_dumpcs_str, platform_schema_bytes,
+    read_and_validate_schema_file, render_schema_json, write_schema_atomic, GeneratedClass,
+    GeneratedSchema,
+};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
