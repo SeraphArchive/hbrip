@@ -59,8 +59,12 @@ from .sources import (
     select_effective_catalog,
 )
 
+from .rust_meta import TRANSIENT_WORKER_ERROR_CODES
+
 _CAB_RE = re.compile(r"CAB-[0-9a-fA-F]+")
-_TRANSIENT_WORKER_ERRORS = frozenset({"worker_eof", "worker_io_error", "protocol_json_error"})
+_TRANSIENT_WORKER_ERRORS = frozenset(TRANSIENT_WORKER_ERROR_CODES) | frozenset(
+    {"worker_eof", "worker_io_error", "protocol_json_error", "process_failed"}
+)
 _GAME_CHECK_INTERVAL_SEC = 2.0
 _RSS_SAMPLE_EVERY = 32
 
@@ -529,12 +533,9 @@ def scan_l1_bundles(
                             continue
                         if rres.status == "ok" and rres.scan is not None:
                             _handle_result(bid, lf_id, ap, rres.scan, None, None, nbytes)
-                        elif rres.status == "unsupported":
-                            # Explicit fallback to UnityPy on unsupported format variant (02 §6)
-                            _, _, _, up_scan, up_code, up_msg, up_bytes = _scan_worker_unitypy((bid, ap, lf_id))
-                            _handle_result(bid, lf_id, ap, up_scan, up_code, up_msg, up_bytes)
-                        elif rres.error_code in _TRANSIENT_WORKER_ERRORS:
-                            # Transient Rust worker crash/EOF: never corrupt availability to load_failed.
+                        elif rres.transient or rres.error_code in _TRANSIENT_WORKER_ERRORS:
+                            # Transient Rust worker crash/EOF: check BEFORE generic `unsupported`
+                            # and never corrupt availability to load_failed.
                             if backend == "auto":
                                 _, _, _, up_scan, up_code, up_msg, up_bytes = _scan_worker_unitypy((bid, ap, lf_id))
                                 if up_code is None and up_scan is not None:
@@ -561,6 +562,10 @@ def scan_l1_bundles(
                                     nbytes,
                                     mark_load_failed_override=False,
                                 )
+                        elif rres.status == "unsupported":
+                            # Explicit fallback to UnityPy on unsupported format variant (02 §6)
+                            _, _, _, up_scan, up_code, up_msg, up_bytes = _scan_worker_unitypy((bid, ap, lf_id))
+                            _handle_result(bid, lf_id, ap, up_scan, up_code, up_msg, up_bytes)
                         else:
                             _handle_result(bid, lf_id, ap, None, rres.error_code or "rust_error", rres.message, nbytes)
                         _maybe_sample_rss(RUST_META_PER_WORKER)
@@ -647,6 +652,8 @@ def ensure_l1_for_bundles(
         [vid, *names, BUNDLE_STATUS_INDEXED],
     ).fetchall()
     bids = [int(r["bundle_id"]) for r in rows]
+    if not bids:
+        return IndexProgress(stage="L1:on_demand", total=0)
     return scan_l1_bundles(
         db,
         version_id=vid,

@@ -74,10 +74,16 @@ fn is_stale_lock(lock_path: &Path) -> bool {
             }
         }
     }
-    // Fallback safety valve if lock file has unreadable/empty contents for > 12h
+    // Fallback safety valve if lock file has unreadable/empty contents:
+    // recover 0-byte crashed lockfiles after 5s (matching Python), otherwise 12h.
     if let Ok(meta) = fs::metadata(lock_path) {
         if let Ok(modified) = meta.modified() {
-            if modified.elapsed().unwrap_or_default() > Duration::from_secs(43200) {
+            let threshold = if meta.len() == 0 {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(43200)
+            };
+            if modified.elapsed().unwrap_or_default() > threshold {
                 return true;
             }
         }
@@ -106,6 +112,11 @@ fn is_pid_alive(pid: u32) -> bool {
 
 #[cfg(unix)]
 fn is_pid_alive(pid: u32) -> bool {
+    // Guard against negative pid_t wraparound: kill(-1, 0) probes every process
+    // and kill(-pgid, 0) probes a process group instead of a single PID!
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
@@ -133,8 +144,9 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let db = dir.join("test.sqlite");
         let lock_file = PathBuf::from(format!("{}.writer.lock", db.display()));
-        // Write a guaranteed non-existent PID
-        fs::write(&lock_file, "4294967290\n").unwrap();
+        // Write a guaranteed non-existent positive PID (<= i32::MAX so Unix kill() never wraps negative)
+        fs::write(&lock_file, "2000000000\n").unwrap();
+        assert!(!is_pid_alive(u32::MAX));
 
         let guard = SingleWriterLock::acquire(&db, Duration::from_millis(200)).unwrap();
         drop(guard);

@@ -148,7 +148,7 @@ def _resolve(aa_dir, out, preset, roots):
     index_db = meta / "index.sqlite"
     build_index(discover_bundles(aa), str(index_db),
                 catalog_hash=_config.read_catalog_hash(aa))
-    idx = Index(str(index_db))
+    idx = Index(str(index_db), read_only=True)
     try:
         targets, bundles = idx.bundles_for_paths(rules)
     finally:

@@ -182,6 +182,7 @@ CREATE INDEX IF NOT EXISTS idx_version_bundle_avail ON version_bundle(version_id
 CREATE INDEX IF NOT EXISTS idx_local_file_bundle ON local_file(bundle_id);
 CREATE INDEX IF NOT EXISTS idx_local_file_abs ON local_file(abs_path);
 CREATE INDEX IF NOT EXISTS idx_serialized_file_name ON serialized_file(internal_name);
+CREATE INDEX IF NOT EXISTS idx_serialized_file_name_nocase ON serialized_file(internal_name COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_serialized_file_bundle ON serialized_file(bundle_id);
 CREATE INDEX IF NOT EXISTS idx_asset_address_ver_key ON asset_address(version_id, key, id);
 CREATE INDEX IF NOT EXISTS idx_asset_address_ver_iid ON asset_address(version_id, internal_id);
@@ -190,6 +191,7 @@ CREATE INDEX IF NOT EXISTS idx_asset_address_ver_type ON asset_address(version_i
 CREATE INDEX IF NOT EXISTS idx_object_class_file ON object(class_id, file_id);
 CREATE INDEX IF NOT EXISTS idx_container_path ON container_mapping(container_path);
 CREATE INDEX IF NOT EXISTS idx_container_file_target ON container_mapping(file_id, target_file_ref, target_path_id);
+CREATE INDEX IF NOT EXISTS idx_container_target_pid ON container_mapping(target_path_id);
 CREATE INDEX IF NOT EXISTS idx_dependency_owner ON dependency(version_id, owner_bundle_id);
 CREATE INDEX IF NOT EXISTS idx_ext_cab ON external_ref(cab);
 CREATE INDEX IF NOT EXISTS idx_media_bank ON media_file(installation_id, bank_name);
@@ -224,6 +226,7 @@ pub const STANDARD_UNITY_CLASSES: &[(i32, &str)] = &[
     (150, "PreloadData"),
     (198, "ParticleSystem"),
     (199, "ParticleSystemRenderer"),
+    (210, "SortingGroup"),
     (212, "SpriteRenderer"),
     (213, "Sprite"),
     (222, "CanvasRenderer"),
@@ -263,6 +266,7 @@ pub fn class_id_to_name(class_id: i32) -> &'static str {
         150 => "PreloadData",
         198 => "ParticleSystem",
         199 => "ParticleSystemRenderer",
+        210 => "SortingGroup",
         212 => "SpriteRenderer",
         213 => "Sprite",
         222 => "CanvasRenderer",
@@ -304,6 +308,7 @@ pub fn class_name_to_id(name: &str) -> Option<i32> {
         "PreloadData" => Some(150),
         "ParticleSystem" => Some(198),
         "ParticleSystemRenderer" => Some(199),
+        "SortingGroup" => Some(210),
         "SpriteRenderer" => Some(212),
         "Sprite" => Some(213),
         "CanvasRenderer" => Some(222),

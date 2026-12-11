@@ -87,6 +87,7 @@ STANDARD_UNITY_CLASS_NAMES: dict[int, str] = {
     150: "PreloadData",
     198: "ParticleSystem",
     199: "ParticleSystemRenderer",
+    210: "SortingGroup",
     212: "SpriteRenderer",
     213: "Sprite",
     222: "CanvasRenderer",
@@ -285,6 +286,8 @@ CREATE INDEX IF NOT EXISTS idx_local_file_abs
     ON local_file(abs_path);
 CREATE INDEX IF NOT EXISTS idx_serialized_file_name
     ON serialized_file(internal_name);
+CREATE INDEX IF NOT EXISTS idx_serialized_file_name_nocase
+    ON serialized_file(internal_name COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_serialized_file_bundle
     ON serialized_file(bundle_id);
 CREATE INDEX IF NOT EXISTS idx_object_class_file
@@ -301,6 +304,8 @@ CREATE INDEX IF NOT EXISTS idx_container_path
     ON container_mapping(container_path);
 CREATE INDEX IF NOT EXISTS idx_container_file_target
     ON container_mapping(file_id, target_file_ref, target_path_id);
+CREATE INDEX IF NOT EXISTS idx_container_target_pid
+    ON container_mapping(target_path_id);
 CREATE INDEX IF NOT EXISTS idx_dependency_owner
     ON dependency(version_id, owner_bundle_id);
 CREATE INDEX IF NOT EXISTS idx_ext_cab
@@ -350,6 +355,8 @@ def _is_pid_alive(pid: int) -> bool:
                 kernel32.CloseHandle(handle)
         except Exception:  # noqa: BLE001
             return True
+    if pid <= 0 or pid > 0x7FFFFFFF:
+        return False
     try:
         os.kill(pid, 0)
         return True
@@ -357,7 +364,7 @@ def _is_pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    except OSError:
+    except (OSError, OverflowError):
         return False
 
 
@@ -857,6 +864,20 @@ class AssetIndexDB:
                 bytes(r["identity"]): (int(r["id"]), r["status"], int(r["parser_revision"]))
                 for r in self.con.execute("SELECT id, identity, status, parser_revision FROM bundle")
             }
+            prior_load_failed_bids: set[int] = {
+                int(r["bundle_id"])
+                for r in self.con.execute(
+                    "SELECT DISTINCT bundle_id FROM version_bundle WHERE availability = ?",
+                    (AVAILABILITY_LOAD_FAILED,),
+                )
+            }
+            prior_lf_stamps: dict[tuple[int, str], tuple[int | None, int | None]] = {
+                (int(r["bundle_id"]), r["source"]): (r["size"], r["mtime_ns"])
+                for r in self.con.execute(
+                    "SELECT bundle_id, source, size, mtime_ns FROM local_file WHERE installation_id = ?",
+                    (installation_id,),
+                )
+            }
             bundle_id_by_file: dict[str, int] = {}
             vb_rows: list[tuple] = []
             lf_rows: list[tuple] = []
@@ -895,6 +916,18 @@ class AssetIndexDB:
                         )
                         status = BUNDLE_STATUS_PENDING
                         existing_map[rec.identity] = (bid, status, prev_rev)
+                    elif status == BUNDLE_STATUS_FAILED and is_local and rec.source_kind is not None:
+                        prev_stamp = prior_lf_stamps.get((bid, rec.source_kind))
+                        if prev_stamp is not None and prev_stamp != (rec.file_size, rec.mtime_ns):
+                            # Repaired/updated file on disk -> reset failed bundle for rescan
+                            self.con.execute(
+                                "UPDATE bundle SET status = ?, updated_at = ? WHERE id = ?",
+                                (BUNDLE_STATUS_STALE, now, bid),
+                            )
+                            status = BUNDLE_STATUS_STALE
+                            existing_map[rec.identity] = (bid, status, prev_rev)
+                            prior_load_failed_bids.discard(bid)
+                            stale_bundles += 1
                     cur_status = status
                 else:
                     if is_sound:
@@ -930,6 +963,7 @@ class AssetIndexDB:
                 if (
                     not is_sound
                     and cur_status == BUNDLE_STATUS_FAILED
+                    and bid in prior_load_failed_bids
                     and rec.availability in (AVAILABILITY_INSTALLED, AVAILABILITY_CACHED, AVAILABILITY_FETCHED)
                 ):
                     eff_availability = AVAILABILITY_LOAD_FAILED
@@ -1393,13 +1427,16 @@ class AssetIndexDB:
     # ------------------------------------------------------------------
 
     def latest_version_id(self, source: str | None = None) -> int | None:
-        if source is not None:
-            r = self.con.execute(
-                "SELECT id FROM version WHERE source = ? ORDER BY id DESC LIMIT 1",
-                (source,),
-            ).fetchone()
-        else:
-            r = self.con.execute("SELECT id FROM version ORDER BY id DESC LIMIT 1").fetchone()
+        try:
+            if source is not None:
+                r = self.con.execute(
+                    "SELECT id FROM version WHERE source = ? ORDER BY id DESC LIMIT 1",
+                    (source,),
+                ).fetchone()
+            else:
+                r = self.con.execute("SELECT id FROM version ORDER BY id DESC LIMIT 1").fetchone()
+        except sqlite3.OperationalError:
+            return None
         return int(r["id"]) if r else None
 
     def list_versions(self) -> list[dict]:
@@ -1764,7 +1801,9 @@ class AssetIndexDB:
                 clauses.append("vb.availability IN ('installed', 'cached', 'fetched', 'load_failed')")
             else:
                 clauses.append("vb.availability IN ('installed', 'cached', 'fetched')")
-        if bundle_ids:
+        if bundle_ids is not None:
+            if not bundle_ids:
+                return []
             bqs = ",".join("?" * len(bundle_ids))
             clauses.append(f"b.id IN ({bqs})")
             params.extend(int(x) for x in bundle_ids)
@@ -1777,6 +1816,7 @@ class AssetIndexDB:
             JOIN local_file lf ON lf.id = (
                 SELECT lf2.id FROM local_file lf2
                 WHERE lf2.bundle_id = b.id
+                  AND NOT (lf2.relative_path LIKE 'Sound/%' OR lf2.relative_path LIKE 'persistent/Sound/%')
                 ORDER BY CASE lf2.source WHEN 'install' THEN 0 WHEN 'cache' THEN 1 ELSE 2 END
                 LIMIT 1
             )
@@ -1902,6 +1942,7 @@ class AssetIndexDB:
             SELECT DISTINCT (
                 SELECT lf.abs_path FROM local_file lf
                 WHERE lf.bundle_id = vb.bundle_id
+                  AND NOT (lf.relative_path LIKE 'Sound/%' OR lf.relative_path LIKE 'persistent/Sound/%')
                 ORDER BY CASE lf.source WHEN 'install' THEN 0 WHEN 'cache' THEN 1 ELSE 2 END
                 LIMIT 1
             ) AS abs_path

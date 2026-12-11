@@ -129,9 +129,10 @@ class DerivedCacheStore:
             return None
         d = dict(row)
         if d.get("location") and not pathlib.Path(d["location"]).is_file():
-            # Backing blob vanished -> evict stale metadata row
-            with self.db.con:
-                self.db.con.execute("DELETE FROM derived_cache WHERE cache_key = ?", (cache_key,))
+            # Backing blob vanished -> evict stale metadata row (only in RW mode)
+            if not self.db.read_only:
+                with self.db.con:
+                    self.db.con.execute("DELETE FROM derived_cache WHERE cache_key = ?", (cache_key,))
             return None
         if touch and not self.db.read_only:
             now = utc_now_iso()

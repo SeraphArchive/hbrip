@@ -18,9 +18,9 @@ use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use hbr_asset_types::{
-    utc_now_iso, AssetError, AssetMetadata, AssetPage, AssetQuery, AssetRef, AssetResult,
-    AssetSummary, Availability, CatalogSource, ContentVersion, DependencyStatus, IndexCoverage,
-    MissingDependency, ObjectMetaSummary, QueryKind, SortOrder,
+    utc_now_iso, AssetError, AssetErrorCode, AssetMetadata, AssetPage, AssetQuery, AssetRef,
+    AssetResult, AssetSummary, Availability, CatalogSource, ContentVersion, DependencyStatus,
+    IndexCoverage, MissingDependency, ObjectMetaSummary, QueryKind, SortOrder,
 };
 use hbr_catalog::{
     is_sound_backed_relative_path, sound_file_hash_name, BundleResolutionReport, Catalog,
@@ -363,8 +363,9 @@ impl AssetIndexDb {
             params![SCHEMA_VERSION.to_string()],
         )
         .map_err(map_sql_err)?;
+        // Preserve stored l0_parser_revision until ingest_l0 actually re-ingests L0 rows!
         tx.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES('l0_parser_revision', ?1)",
+            "INSERT OR IGNORE INTO meta(key, value) VALUES('l0_parser_revision', ?1)",
             params![L0_PARSER_REVISION.to_string()],
         )
         .map_err(map_sql_err)?;
@@ -727,6 +728,39 @@ impl AssetIndexDb {
             }
         }
 
+        let mut prior_load_failed_bids: HashSet<i64> = HashSet::new();
+        {
+            let mut stmt = tx
+                .prepare("SELECT DISTINCT bundle_id FROM version_bundle WHERE availability = 'load_failed'")
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, i64>(0))
+                .map_err(map_sql_err)?;
+            for item in rows {
+                prior_load_failed_bids.insert(item.map_err(map_sql_err)?);
+            }
+        }
+        let mut prior_lf_stamps: HashMap<(i64, String), (Option<i64>, Option<i64>)> = HashMap::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT bundle_id, source, size, mtime_ns FROM local_file WHERE installation_id = ?1",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![installation_id], |r| {
+                    Ok((
+                        (r.get::<_, i64>(0)?, r.get::<_, String>(1)?),
+                        (r.get::<_, Option<i64>>(2)?, r.get::<_, Option<i64>>(3)?),
+                    ))
+                })
+                .map_err(map_sql_err)?;
+            for item in rows {
+                let (k, v) = item.map_err(map_sql_err)?;
+                prior_lf_stamps.insert(k, v);
+            }
+        }
+
         let mut bundle_ids: HashMap<String, i64> = HashMap::with_capacity(resolution.bundles.len());
         let mut new_bundles = 0usize;
         let mut reused_indexed_bundles = 0usize;
@@ -774,10 +808,11 @@ impl AssetIndexDb {
             for (bfile, rec) in &resolution.bundles {
                 let is_local = rec.availability.is_locally_readable();
                 let is_sound_backed = is_sound_backed_relative_path(rec.relative_path.as_deref());
-                let (bid, bundle_failed) = if let Some((id, status, prev)) =
+                let (bid, bundle_load_failed) = if let Some((id, status, prev)) =
                     existing_bundles.get(&rec.identity[..]).cloned()
                 {
-                    let mut failed = status == "failed";
+                    let mut load_failed =
+                        status == "failed" && prior_load_failed_bids.contains(&id);
                     if is_sound_backed {
                         if status != "indexed" || prev != L1_PARSER_REVISION {
                             upd_bundle_status
@@ -786,7 +821,7 @@ impl AssetIndexDb {
                         } else {
                             reused_indexed_bundles += 1;
                         }
-                        failed = false;
+                        load_failed = false;
                     } else if status == "indexed" && prev == L1_PARSER_REVISION {
                         reused_indexed_bundles += 1;
                     } else if status == "indexed" && prev != L1_PARSER_REVISION {
@@ -797,8 +832,22 @@ impl AssetIndexDb {
                         upd_bundle_status
                             .execute(params!["pending", prev, now, id])
                             .map_err(map_sql_err)?;
+                    } else if status == "failed" && is_local {
+                        if let Some(sk) = &rec.source_kind {
+                            let cur_stamp = (rec.file_size.map(|s| s as i64), rec.mtime_ns);
+                            if let Some(prev_stamp) = prior_lf_stamps.get(&(id, sk.clone())) {
+                                if *prev_stamp != cur_stamp {
+                                    // Repaired/updated file on disk -> reset failed bundle for rescan
+                                    upd_bundle_status
+                                        .execute(params!["stale", prev, now, id])
+                                        .map_err(map_sql_err)?;
+                                    prior_load_failed_bids.remove(&id);
+                                    load_failed = false;
+                                }
+                            }
+                        }
                     }
-                    (id, failed)
+                    (id, load_failed)
                 } else {
                     new_bundles += 1;
                     let (init_status, init_rev) = if is_sound_backed {
@@ -829,8 +878,8 @@ impl AssetIndexDb {
                 };
                 bundle_ids.insert(bfile.clone(), bid);
 
-                // Preserve `load_failed` across versions when the bundle content is known failed
-                let eff_avail = if bundle_failed && is_local {
+                // Preserve `load_failed` across versions only when previously confirmed load_failed & unchanged on disk
+                let eff_avail = if bundle_load_failed && is_local {
                     Availability::LoadFailed
                 } else {
                     rec.availability
@@ -879,8 +928,31 @@ impl AssetIndexDb {
             0
         };
 
-        // Re-ingest L0 rows when `L0_PARSER_REVISION` changed, even if the version already existed
-        let need_l0_reingest = self.l0_revision_changed;
+        // Re-ingest L0 rows when `L0_PARSER_REVISION` changed for this version (matches Python)
+        let ver_l0_key = format!("version:{version_id}:l0_parser_revision");
+        let stored_ver_l0_rev: Option<i64> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![&ver_l0_key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+            .and_then(|s| s.parse::<i64>().ok());
+        let stored_global_l0_rev: Option<i64> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'l0_parser_revision'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+            .and_then(|s| s.parse::<i64>().ok());
+        let need_l0_reingest = self.l0_revision_changed
+            || stored_ver_l0_rev
+                .or(stored_global_l0_rev)
+                .map(|r| r != L0_PARSER_REVISION)
+                .unwrap_or(false);
         if need_l0_reingest && existing_ver_addrs > 0 {
             tx.execute(
                 "DELETE FROM asset_address WHERE version_id = ?1",
@@ -1021,6 +1093,17 @@ impl AssetIndexDb {
             (addrs.len(), dep_cnt)
         };
 
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+            params![&ver_l0_key, L0_PARSER_REVISION.to_string()],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('l0_parser_revision', ?1)",
+            params![L0_PARSER_REVISION.to_string()],
+        )
+        .map_err(map_sql_err)?;
+
         tx.commit().map_err(map_sql_err)?;
         self.l0_revision_changed = false;
 
@@ -1073,7 +1156,7 @@ impl AssetIndexDb {
         let bid: Option<i64> = self
             .conn
             .query_row(
-                "SELECT bundle_id FROM version_bundle WHERE version_id = ?1 AND bundle_file = ?2",
+                "SELECT bundle_id FROM version_bundle WHERE version_id = ?1 AND (bundle_file = ?2 OR logical_name = ?2) LIMIT 1",
                 params![version_id, bundle_file],
                 |r| r.get(0),
             )
@@ -1121,7 +1204,7 @@ impl AssetIndexDb {
         )
         .map_err(map_sql_err)?;
         tx.execute(
-            "UPDATE bundle SET status = CASE WHEN status = 'unavailable' THEN 'pending' ELSE status END,
+            "UPDATE bundle SET status = CASE WHEN status IN ('unavailable', 'failed') THEN 'pending' ELSE status END,
                                updated_at = ?1
              WHERE id = ?2",
             params![utc_now_iso(), bid],
@@ -1257,7 +1340,7 @@ impl AssetIndexDb {
         if let Some(av) = restored_avail {
             tx.execute(
                 "UPDATE version_bundle SET availability = ?1
-                 WHERE bundle_id = ?2 AND availability = 'load_failed'",
+                 WHERE bundle_id = ?2 AND availability IN ('load_failed', 'missing')",
                 params![av, bundle_id],
             )
             .map_err(map_sql_err)?;
@@ -1708,12 +1791,19 @@ impl AssetIndexDb {
                                             Err(fb_err) => {
                                                 summary.failed += 1;
                                                 summary.unsupported += 1;
+                                                let mark_lf = !matches!(
+                                                    fb_err.code,
+                                                    AssetErrorCode::Cancelled
+                                                        | AssetErrorCode::ComponentMissing
+                                                        | AssetErrorCode::VersionChanged
+                                                        | AssetErrorCode::IoError
+                                                );
                                                 self.record_l1_error(
                                                     bid,
                                                     Some(vid),
                                                     err.code(),
                                                     &format!("{err}; fallback failed: {fb_err}"),
-                                                    true,
+                                                    mark_lf,
                                                 )
                                             }
                                         }
@@ -1789,7 +1879,12 @@ impl AssetIndexDb {
                  JOIN bundle b ON b.id = vb.bundle_id
                  WHERE vb.version_id = ?1
                    AND vb.availability IN ('installed', 'cached', 'fetched')
-                   AND b.status IN ('pending', 'stale')",
+                   AND b.status IN ('pending', 'stale')
+                   AND EXISTS (
+                       SELECT 1 FROM local_file lf
+                       WHERE lf.bundle_id = vb.bundle_id
+                         AND NOT (lf.relative_path LIKE 'Sound/%' OR lf.relative_path LIKE 'persistent/Sound/%')
+                   )",
                 params![vid],
                 |r| r.get(0),
             )
@@ -1971,10 +2066,13 @@ impl AssetIndexDb {
         if let Some(lang) = &q.language {
             let l = escape_like(&lang.to_lowercase());
             sql.push_str(&format!(
-                " AND (LOWER(aa.key) LIKE ?{p_idx} ESCAPE '\\' OR LOWER(aa.key) LIKE ?{} ESCAPE '\\' OR LOWER(aa.key) LIKE ?{} ESCAPE '\\' OR LOWER(aa.key) LIKE ?{} ESCAPE '\\')",
+                " AND (LOWER(aa.key) LIKE ?{p_idx} ESCAPE '\\' OR LOWER(aa.key) LIKE ?{} ESCAPE '\\' OR LOWER(aa.key) LIKE ?{} ESCAPE '\\' OR LOWER(aa.key) LIKE ?{} ESCAPE '\\' OR LOWER(COALESCE(aa.internal_id,'')) LIKE ?{p_idx} ESCAPE '\\' OR LOWER(COALESCE(aa.internal_id,'')) LIKE ?{} ESCAPE '\\' OR LOWER(COALESCE(aa.internal_id,'')) LIKE ?{} ESCAPE '\\' OR LOWER(COALESCE(aa.internal_id,'')) LIKE ?{} ESCAPE '\\')",
                 p_idx + 1,
                 p_idx + 2,
-                p_idx + 3
+                p_idx + 3,
+                p_idx + 1,
+                p_idx + 2,
+                p_idx + 3,
             ));
             binds.push(format!("%/{l}/%").into());
             binds.push(format!("%_{l}.%").into());
@@ -2299,17 +2397,23 @@ impl AssetIndexDb {
         };
 
         let class_dict = self.class_name_map()?;
-        // Resolve container_path for both same-SF (target_file_ref=0) and cross-SF (target_file_ref>0)
-        let key_expr = "COALESCE((SELECT cm.container_path FROM container_mapping cm
-                                  WHERE cm.target_path_id = o.path_id
-                                    AND ((cm.file_id = o.file_id AND cm.target_file_ref = 0)
-                                         OR (cm.target_file_ref > 0 AND EXISTS (
-                                             SELECT 1 FROM external_ref er
-                                             WHERE er.file_id = cm.file_id
-                                               AND er.ref_index = cm.target_file_ref
-                                               AND LOWER(COALESCE(er.cab, '')) = LOWER(sf.internal_name)
-                                         )))
-                                  LIMIT 1), sf.internal_name || '#' || o.path_id)";
+        // Resolve container_path via indexed same-file lookup first, then indexed target_path_id
+        // cross-SF lookup (avoids O(N*M) full scan of container_mapping).
+        let key_expr = "COALESCE(
+                            (SELECT cm.container_path FROM container_mapping cm
+                             WHERE cm.file_id = o.file_id AND cm.target_file_ref = 0 AND cm.target_path_id = o.path_id
+                             LIMIT 1),
+                            (SELECT cm.container_path FROM container_mapping cm
+                             WHERE cm.target_path_id = o.path_id AND cm.target_file_ref > 0
+                               AND EXISTS (
+                                   SELECT 1 FROM external_ref er
+                                   WHERE er.file_id = cm.file_id
+                                     AND er.ref_index = cm.target_file_ref
+                                     AND er.cab = sf.internal_name COLLATE NOCASE
+                               )
+                             LIMIT 1),
+                            sf.internal_name || '#' || o.path_id
+                        )";
 
         let mut sql = format!(
             "SELECT o.file_id, o.path_id, o.class_id, o.byte_size, sf.bundle_id, sf.internal_name,
@@ -2321,7 +2425,10 @@ impl AssetIndexDb {
         let mut binds: Vec<rusqlite::types::Value> = Vec::new();
         let mut p_idx = 1usize;
 
-        if let Some(vid) = q.version_id {
+        let filter_vid = q
+            .version_id
+            .or_else(|| if q.source.is_some() { cov.version_id } else { None });
+        if let Some(vid) = filter_vid {
             sql.push_str(&format!(
                 " AND EXISTS (SELECT 1 FROM version_bundle vb WHERE vb.version_id = ?{p_idx} AND vb.bundle_id = sf.bundle_id)"
             ));
@@ -2957,20 +3064,24 @@ impl AssetIndexDb {
         self.conn
             .query_row(
                 "SELECT sf.internal_name, o.path_id, o.class_id, o.byte_offset, o.byte_size,
-                        (SELECT cm.container_path FROM container_mapping cm
-                         WHERE cm.target_path_id = o.path_id
-                           AND ((cm.file_id = o.file_id AND cm.target_file_ref = 0)
-                                OR (cm.target_file_ref > 0 AND EXISTS (
-                                    SELECT 1 FROM external_ref er
-                                    WHERE er.file_id = cm.file_id
-                                      AND er.ref_index = cm.target_file_ref
-                                      AND LOWER(COALESCE(er.cab, '')) = LOWER(sf.internal_name)
-                                )))
-                         LIMIT 1)
+                        COALESCE(
+                            (SELECT cm.container_path FROM container_mapping cm
+                             WHERE cm.file_id = o.file_id AND cm.target_file_ref = 0 AND cm.target_path_id = o.path_id
+                             LIMIT 1),
+                            (SELECT cm.container_path FROM container_mapping cm
+                             WHERE cm.target_path_id = o.path_id AND cm.target_file_ref > 0
+                               AND EXISTS (
+                                   SELECT 1 FROM external_ref er
+                                   WHERE er.file_id = cm.file_id
+                                     AND er.ref_index = cm.target_file_ref
+                                     AND er.cab = sf.internal_name COLLATE NOCASE
+                               )
+                             LIMIT 1)
+                        )
                  FROM object o
                  JOIN serialized_file sf ON sf.id = o.file_id
                  WHERE sf.bundle_id = ?1
-                   AND LOWER(sf.internal_name) = LOWER(?2)
+                   AND sf.internal_name = ?2 COLLATE NOCASE
                    AND o.path_id = ?3
                  LIMIT 1",
                 params![bundle_id, serialized_file, path_id],
@@ -3197,7 +3308,7 @@ impl AssetIndexDb {
                 "SELECT DISTINCT sf_target.bundle_id
                  FROM serialized_file sf_src
                  JOIN external_ref er ON er.file_id = sf_src.id
-                 JOIN serialized_file sf_target ON LOWER(sf_target.internal_name) = LOWER(er.cab)
+                 JOIN serialized_file sf_target ON sf_target.internal_name = er.cab COLLATE NOCASE
                  JOIN version_bundle vb ON vb.version_id = ?1 AND vb.bundle_id = sf_target.bundle_id
                  WHERE sf_src.bundle_id = ?2 AND er.cab IS NOT NULL AND er.cab != ''",
             )
@@ -3285,16 +3396,20 @@ impl AssetIndexDb {
             .conn
             .prepare(
                 "SELECT sf.internal_name, o.path_id, o.class_id, o.byte_offset, o.byte_size,
-                        (SELECT cm.container_path FROM container_mapping cm
-                         WHERE cm.target_path_id = o.path_id
-                           AND ((cm.file_id = o.file_id AND cm.target_file_ref = 0)
-                                OR (cm.target_file_ref > 0 AND EXISTS (
-                                    SELECT 1 FROM external_ref er
-                                    WHERE er.file_id = cm.file_id
-                                      AND er.ref_index = cm.target_file_ref
-                                      AND LOWER(COALESCE(er.cab, '')) = LOWER(sf.internal_name)
-                                )))
-                         LIMIT 1)
+                        COALESCE(
+                            (SELECT cm.container_path FROM container_mapping cm
+                             WHERE cm.file_id = o.file_id AND cm.target_file_ref = 0 AND cm.target_path_id = o.path_id
+                             LIMIT 1),
+                            (SELECT cm.container_path FROM container_mapping cm
+                             WHERE cm.target_path_id = o.path_id AND cm.target_file_ref > 0
+                               AND EXISTS (
+                                   SELECT 1 FROM external_ref er
+                                   WHERE er.file_id = cm.file_id
+                                     AND er.ref_index = cm.target_file_ref
+                                     AND er.cab = sf.internal_name COLLATE NOCASE
+                               )
+                             LIMIT 1)
+                        )
                  FROM object o
                  JOIN serialized_file sf ON sf.id = o.file_id
                  WHERE sf.bundle_id = ?1

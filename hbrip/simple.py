@@ -134,7 +134,7 @@ def run_assets(game_root, out, types, workers, budget):
     with bar:
         build_index(bundles, str(index_db), workers=workers, budget=budget,
                     catalog_hash=gp.catalog_hash, progress=lambda n: bar.advance(task, n))
-    idx = Index(str(index_db))
+    idx = Index(str(index_db), read_only=True)
     try:
         targets = idx.bundles_for(types=types)
     finally:

@@ -251,7 +251,7 @@ def _record(led, acc=None):
 
 def cmd_extract(a):
     from . import catalog as _catalog
-    idx = Index(a.db)
+    idx = Index(a.db, read_only=True)
     types = a.types.split(",") if a.types else None
     cat_db = pathlib.Path(a.db).with_name("catalog.sqlite")
     addr = getattr(a, "address", None) or []

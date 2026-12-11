@@ -89,8 +89,10 @@ def build_index(
 class Index:
     """Read-oriented handle over the normalized :class:`AssetIndexDB`."""
 
-    def __init__(self, db_path, *, read_only: bool = False):
-        self.db = AssetIndexDB(db_path, read_only=read_only, recover_inflight=not read_only)
+    def __init__(self, db_path, *, read_only: bool | None = None):
+        p = pathlib.Path(db_path)
+        eff_ro = (p.is_file() and p.stat().st_size > 0) if read_only is None else bool(read_only)
+        self.db = AssetIndexDB(db_path, read_only=eff_ro, recover_inflight=not eff_ro)
         self.con = self.db.con
 
     def resolve_cab(self, cab: str) -> str | None:

@@ -87,7 +87,7 @@ def parse_acb_metadata(acb_bytes: bytes) -> tuple[str | None, list[str], str | N
         cn_blob = root.get_cell(0, "CueNameTable")
         if isinstance(cn_blob, (bytes, bytearray)) and len(cn_blob) >= 4:
             cnt = UTF(bytes(cn_blob))
-            for i in range(cnt.rows):
+            for i in range(cnt.row_count):
                 cn = cnt.get_cell(i, "CueName")
                 if isinstance(cn, str) and cn:
                     cue_names.append(cn)

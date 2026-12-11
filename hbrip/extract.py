@@ -234,7 +234,7 @@ def extract_bundle(target, db_path, out_root, types, path_glob=None, mesh_format
     if counts is not None:
         counts.setdefault("skipped_type", {})
         counts.setdefault("truncated", 0)
-    idx = Index(db_path)
+    idx = Index(db_path, read_only=True)
     try:
         dep_map = None
         dep_path_resolver = None
