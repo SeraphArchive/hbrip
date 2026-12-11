@@ -1,12 +1,14 @@
 //! Native Rust CLI for `hbrip` (03 §7).
 //!
-//! * `--help`, `discover`, `catalog`, `search`, `metadata`, `index`, `versions`,
-//!   `media`, `cdn`, `components`, and `server` run natively without starting Python.
+//! * `--help`, `discover`, `catalog`, `search`, `browse`, `metadata`, `index`,
+//!   `versions`, `diff`, `media`, `cdn`, `components`, and `serve`/`server` run
+//!   natively without starting Python.
 //! * `preview`, `export`, and catalog-backed `masterdata query` start the persistent
 //!   Python UnityPy Worker lazily on demand.
 //! * Legacy plain commands (`unpack`, `scripts`, `translation`, `images`, `models`,
-//!   `text`, `fonts`, `prefabs`, `data`, `audio`, `movies`), `advanced ...`, and
-//!   legacy `<game> <out>` delegate cleanly to the Python `hbrip` pipeline.
+//!   `text`, `fonts`, `prefabs`, `data`, `audio`, `movies`), `advanced ...`, legacy
+//!   flag forms of `index`/`media`/`catalog`, and legacy `<game> <out>` delegate
+//!   cleanly to the Python `hbrip` pipeline.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -45,35 +47,41 @@ const NATIVE_COMMANDS: &[&str] = &[
     "discover",
     "catalog",
     "search",
+    "browse",
     "metadata",
     "index",
     "preview",
     "export",
     "versions",
+    "diff",
     "masterdata",
     "media",
     "cdn",
     "server",
+    "serve",
     "components",
 ];
 
 fn print_help() {
     println!(
-        r#"usage: hbrip [--data-dir <dir>] [--db <sqlite>] [--json] <command> [options]
+        r#"usage: hbrip [--data-dir <dir>] [--db <sqlite>] [--json] [--read-only] <command> [options]
 
 native asset-core commands (no Python required unless Unity decoding is needed):
   discover      discover Heaven Burns Red installations
   catalog       open effective Catalog (L0), resolve bundle sources, and update index
   search        keyset-paginated search across addresses, bundles, objects, or media
+  browse        alias for `search` (zero-Python asset browsing)
   metadata      inspect asset/bundle/object/media metadata and dependency availability
-  index         manage layered index: `status`, `build`, `gc`
+  index         manage layered index: `status`, `build`, `gc`, `vacuum`
   preview       generate or fetch cached preview / thumbnail (uses UnityPy worker if needed)
   export        selectively export asset(s) with strict dependency closure check & staging
   versions      inspect indexed versions: `list`, `diff`
+  diff          alias for `versions diff` (zero-Python version comparison)
   masterdata    MasterBin schema, table query (JSON/CSV), and semantic diff
   media         inspect or scan Sound/ CRIWARE ACB/AWB/USM files
   cdn           opt-in CDN fetch (§4.1, disabled by default): `fetch`, `fetch-catalog`
-  server        run JSON-RPC 2.0 server (`--stdio`, `--listen [endpoint]`, or `--ping [endpoint]`)
+  serve         run JSON-RPC 2.0 server (`--stdio`, `--listen [endpoint]`, or `--ping [endpoint]`)
+  server        alias for `serve`
   components    inspect optional components (`status`) or install offline archive (`install`)
 
 legacy batch commands (delegated to Python hbrip runtime for full backward compatibility):
@@ -83,7 +91,7 @@ legacy batch commands (delegated to Python hbrip runtime for full backward compa
     );
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Debug)]
 struct GlobalOpts {
     data_dir: Option<PathBuf>,
     db_path: Option<PathBuf>,
@@ -91,7 +99,7 @@ struct GlobalOpts {
     read_only: bool,
 }
 
-fn build_core(global: &GlobalOpts) -> AssetResult<Arc<AssetCore>> {
+fn storage_from_global(global: &GlobalOpts) -> StoragePaths {
     let mut storage = match &global.data_dir {
         Some(d) => StoragePaths::from_root(d),
         None => StoragePaths::default_os_paths(),
@@ -99,6 +107,11 @@ fn build_core(global: &GlobalOpts) -> AssetResult<Arc<AssetCore>> {
     if let Some(db) = &global.db_path {
         storage.index_db = db.clone();
     }
+    storage
+}
+
+fn build_core(global: &GlobalOpts) -> AssetResult<Arc<AssetCore>> {
+    let storage = storage_from_global(global);
     let worker_config = UnityWorkerClient::discover(&storage.components_dir, &[]);
     let cfg = AssetCoreConfig {
         storage,
@@ -152,7 +165,70 @@ fn take_opt(args: &[String], i: &mut usize, flag: &str) -> AssetResult<String> {
     Ok(args[*i].clone())
 }
 
-fn delegate_legacy_python(full_argv: &[String], storage: &StoragePaths) -> ExitCode {
+fn has_flag(args: &[String], flag: &str) -> bool {
+    let prefix = format!("{flag}=");
+    args.iter().any(|a| a == flag || a.starts_with(&prefix))
+}
+
+/// Extract leading global options (`--data-dir`, `--db`, `--json`, `--read-only`)
+/// that appear before the command token. Supports both `--flag val` and `--flag=val`.
+fn split_leading_globals(raw_args: &[String]) -> AssetResult<(GlobalOpts, Vec<String>)> {
+    let mut global = GlobalOpts::default();
+    let mut i = 0usize;
+    while i < raw_args.len() {
+        let a = raw_args[i].as_str();
+        if a == "--data-dir" {
+            global.data_dir = Some(PathBuf::from(take_opt(raw_args, &mut i, "--data-dir")?));
+        } else if let Some(v) = a.strip_prefix("--data-dir=") {
+            global.data_dir = Some(PathBuf::from(v));
+        } else if a == "--db" {
+            global.db_path = Some(PathBuf::from(take_opt(raw_args, &mut i, "--db")?));
+        } else if let Some(v) = a.strip_prefix("--db=") {
+            global.db_path = Some(PathBuf::from(v));
+        } else if a == "--json" {
+            global.json = true;
+        } else if a == "--read-only" {
+            global.read_only = true;
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    Ok((global, raw_args[i..].to_vec()))
+}
+
+/// Extract trailing/inline global options for native commands so users can write
+/// e.g. `hbrip discover --json` or `hbrip index status --db foo.sqlite --json`.
+fn extract_native_globals(mut global: GlobalOpts, args: &[String]) -> AssetResult<(GlobalOpts, Vec<String>)> {
+    let mut rest = Vec::with_capacity(args.len());
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--data-dir" {
+            global.data_dir = Some(PathBuf::from(take_opt(args, &mut i, "--data-dir")?));
+        } else if let Some(v) = a.strip_prefix("--data-dir=") {
+            global.data_dir = Some(PathBuf::from(v));
+        } else if a == "--db" {
+            global.db_path = Some(PathBuf::from(take_opt(args, &mut i, "--db")?));
+        } else if let Some(v) = a.strip_prefix("--db=") {
+            global.db_path = Some(PathBuf::from(v));
+        } else if a == "--json" {
+            global.json = true;
+        } else if a == "--read-only" {
+            global.read_only = true;
+        } else {
+            rest.push(a.to_string());
+        }
+        i += 1;
+    }
+    Ok((global, rest))
+}
+
+fn delegate_legacy_python(
+    legacy_argv: &[String],
+    global: &GlobalOpts,
+    storage: &StoragePaths,
+) -> ExitCode {
     let mut search_roots = vec![storage.components_dir.join("unitypy")];
     if let Ok(cwd) = env::current_dir() {
         search_roots.push(cwd.clone());
@@ -170,6 +246,17 @@ fn delegate_legacy_python(full_argv: &[String], storage: &StoragePaths) -> ExitC
         }
     }
 
+    // Forward leading --db for legacy `index` if not already supplied in legacy_argv
+    let mut forward_args: Vec<String> = legacy_argv.to_vec();
+    if let Some(db) = &global.db_path {
+        if forward_args.first().map(String::as_str) == Some("index")
+            && !has_flag(&forward_args, "--db")
+        {
+            forward_args.push("--db".to_string());
+            forward_args.push(db.to_string_lossy().into_owned());
+        }
+    }
+
     // Prefer installed directory-based UnityPy Worker component (`--legacy-cli`)
     let comp_worker = storage.components_dir.join("unitypy").join(if cfg!(windows) {
         "hbrip-unitypy-worker.exe"
@@ -177,11 +264,12 @@ fn delegate_legacy_python(full_argv: &[String], storage: &StoragePaths) -> ExitC
         "hbrip-unitypy-worker"
     });
     if comp_worker.is_file() {
-        match Command::new(&comp_worker)
-            .arg("--legacy-cli")
-            .args(full_argv)
-            .status()
-        {
+        let mut cmd = Command::new(&comp_worker);
+        cmd.arg("--legacy-cli").args(&forward_args);
+        if let Some(dd) = &global.data_dir {
+            cmd.env("HBRIP_DATA_DIR", dd);
+        }
+        match cmd.status() {
             Ok(st) => return ExitCode::from(st.code().unwrap_or(1) as u8),
             Err(e) => {
                 eprintln!("hbrip: failed to run {}: {e}", comp_worker.display());
@@ -196,12 +284,19 @@ fn delegate_legacy_python(full_argv: &[String], storage: &StoragePaths) -> ExitC
                 "unitypy-worker",
                 "Python runtime not found for legacy batch command",
             ),
-            false,
+            global.json,
         );
     };
 
     let mut cmd = Command::new(&python);
-    cmd.arg("-m").arg("hbrip.cli").args(full_argv);
+    cmd.arg("-m")
+        .arg("hbrip.cli")
+        .args(&forward_args)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8");
+    if let Some(dd) = &global.data_dir {
+        cmd.env("HBRIP_DATA_DIR", dd);
+    }
     // Ensure repo root is on PYTHONPATH if running from rust/target/...
     for r in &search_roots {
         if r.join("hbrip").join("cli.py").is_file() {
@@ -218,47 +313,74 @@ fn delegate_legacy_python(full_argv: &[String], storage: &StoragePaths) -> ExitC
     }
 }
 
-fn should_delegate_legacy(raw_args: &[String]) -> bool {
-    let Some(first) = raw_args.first().map(String::as_str) else {
+fn should_delegate_legacy(rest: &[String]) -> bool {
+    let Some(first) = rest.first().map(String::as_str) else {
         return false;
     };
     if first == "advanced" || LEGACY_PLAIN_COMMANDS.contains(&first) {
         return true;
     }
     if !first.starts_with('-') && !NATIVE_COMMANDS.contains(&first) {
-        // Legacy 2-folder invocation: `hbrip <game> <out>`
-        return true;
+        // Legacy 2-folder invocation: `hbrip <game> <out>` only when `first` is an
+        // existing filesystem path OR a second positional argument is provided.
+        // Single unknown words like `hbrip typo` fail natively as unknown command (exit 2).
+        let has_second_positional = rest
+            .get(1)
+            .map(|s| !s.starts_with('-'))
+            .unwrap_or(false);
+        return Path::new(first).exists() || has_second_positional;
     }
-    // `hbrip catalog --out <dir>` or `hbrip media --sound ... --out ... --ledger ...`
-    // are legacy advanced commands if `--out` or `--ledger` is passed!
     if first == "catalog"
-        && raw_args
-            .iter()
-            .any(|a| matches!(a.as_str(), "--out" | "--resource-locations" | "--bundle-dependencies" | "--bundle-sources"))
+        && (has_flag(rest, "--out")
+            || has_flag(rest, "--resource-locations")
+            || has_flag(rest, "--bundle-dependencies")
+            || has_flag(rest, "--bundle-sources"))
     {
         return true;
     }
-    if first == "media" && raw_args.iter().any(|a| a == "--ledger") {
-        return true;
+    if first == "media" {
+        if let Some(sub) = rest.get(1).map(String::as_str) {
+            if !matches!(sub, "info" | "scan" | "-h" | "--help") {
+                return true;
+            }
+        }
+        if has_flag(rest, "--ledger") || has_flag(rest, "--out") || has_flag(rest, "--sound") {
+            return true;
+        }
     }
-    if first == "index" && raw_args.iter().any(|a| a == "--bundles") {
-        return true;
+    if first == "index" {
+        if let Some(sub) = rest.get(1).map(String::as_str) {
+            if !matches!(sub, "status" | "build" | "gc" | "vacuum" | "-h" | "--help") {
+                return true;
+            }
+        }
+        if has_flag(rest, "--bundles") {
+            return true;
+        }
     }
     false
 }
 
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().skip(1).collect();
-    if raw_args.is_empty() || raw_args[0] == "-h" || raw_args[0] == "--help" {
+    let (leading_global, after_leading) = match split_leading_globals(&raw_args) {
+        Ok(v) => v,
+        Err(e) => return emit_err(&e, raw_args.iter().any(|a| a == "--json")),
+    };
+
+    if after_leading.is_empty()
+        || after_leading[0] == "-h"
+        || after_leading[0] == "--help"
+    {
         print_help();
         return ExitCode::SUCCESS;
     }
-    if raw_args[0] == "--version" || raw_args[0] == "-V" {
+    if after_leading[0] == "--version" || after_leading[0] == "-V" {
         println!("hbrip {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
-    if raw_args.iter().any(|a| a == "--self-check") {
-        let json_mode = raw_args.iter().any(|a| a == "--json");
+    if after_leading.iter().any(|a| a == "--self-check") {
+        let json_mode = leading_global.json || after_leading.iter().any(|a| a == "--json");
         match run_native_self_check() {
             Ok(val) => {
                 if json_mode {
@@ -272,30 +394,15 @@ fn main() -> ExitCode {
         }
     }
 
-    if should_delegate_legacy(&raw_args) {
-        let storage = StoragePaths::default_os_paths();
-        return delegate_legacy_python(&raw_args, &storage);
+    if should_delegate_legacy(&after_leading) {
+        let storage = storage_from_global(&leading_global);
+        return delegate_legacy_python(&after_leading, &leading_global, &storage);
     }
 
-    let mut global = GlobalOpts::default();
-    let mut rest: Vec<String> = Vec::new();
-    let mut i = 0usize;
-    while i < raw_args.len() {
-        match raw_args[i].as_str() {
-            "--data-dir" => match take_opt(&raw_args, &mut i, "--data-dir") {
-                Ok(v) => global.data_dir = Some(PathBuf::from(v)),
-                Err(e) => return emit_err(&e, global.json),
-            },
-            "--db" => match take_opt(&raw_args, &mut i, "--db") {
-                Ok(v) => global.db_path = Some(PathBuf::from(v)),
-                Err(e) => return emit_err(&e, global.json),
-            },
-            "--json" => global.json = true,
-            "--read-only" => global.read_only = true,
-            other => rest.push(other.to_string()),
-        }
-        i += 1;
-    }
+    let (global, rest) = match extract_native_globals(leading_global.clone(), &after_leading) {
+        Ok(v) => v,
+        Err(e) => return emit_err(&e, leading_global.json),
+    };
 
     if rest.is_empty() || rest[0] == "-h" || rest[0] == "--help" {
         print_help();
@@ -307,16 +414,17 @@ fn main() -> ExitCode {
     let res = match cmd {
         "discover" => cmd_discover(&global, sub_args),
         "catalog" => cmd_catalog(&global, sub_args),
-        "search" => cmd_search(&global, sub_args),
+        "search" | "browse" => cmd_search(&global, sub_args, cmd),
         "metadata" => cmd_metadata(&global, sub_args),
         "index" => cmd_index(&global, sub_args),
         "preview" => cmd_preview(&global, sub_args),
         "export" => cmd_export(&global, sub_args),
         "versions" => cmd_versions(&global, sub_args),
+        "diff" => cmd_versions_diff(&global, sub_args),
         "masterdata" => cmd_masterdata(&global, sub_args),
         "media" => cmd_media(&global, sub_args),
         "cdn" => cmd_cdn(&global, sub_args),
-        "server" => cmd_server(&global, sub_args),
+        "server" | "serve" => cmd_server(&global, sub_args),
         "components" => cmd_components(&global, sub_args),
         other => Err(AssetError::invalid_argument(format!(
             "unknown command '{other}' (run `hbrip --help`)"
@@ -336,12 +444,7 @@ fn cmd_discover(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
     }
     let core = build_core(&GlobalOpts {
         read_only: true,
-        ..GlobalOpts {
-            data_dir: global.data_dir.clone(),
-            db_path: global.db_path.clone(),
-            json: global.json,
-            read_only: true,
-        }
+        ..global.clone()
     })?;
     let hints: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
     let list = core.discover_installations(&hints);
@@ -370,16 +473,15 @@ fn cmd_catalog(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
             "usage: hbrip catalog [--game <dir>] [--aa <dir>] [--catalog <file>] \
              [--asset-hash <hex>] [--asset-version <ver>] [--channel <ch>] \
              [--read-playerprefs] [--cache-dir <dir>] [--remote-catalog-dir <dir>] \
-             [--no-auto-cache] [--index-media] [--json]"
+             [--persistent-sound-dir <dir>] [--locallow <dir>] [--fetched-cache-dir <dir>] \
+             [--no-local-list] [--no-auto-cache] [--index-media] [--json]"
         );
         return Ok(());
     }
     let mut req = OpenCatalogRequest {
         auto_detect_windows_cache: true,
-        asset_state: AssetState {
-            channel: "global".to_string(),
-            ..Default::default()
-        },
+        load_local_list: true,
+        asset_state: AssetState::default(),
         ..Default::default()
     };
     let mut i = 0usize;
@@ -401,6 +503,14 @@ fn cmd_catalog(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
             "--remote-catalog-dir" => req
                 .remote_catalog_dirs
                 .push(take_opt(args, &mut i, "--remote-catalog-dir")?),
+            "--persistent-sound-dir" => req
+                .persistent_sound_dirs
+                .push(take_opt(args, &mut i, "--persistent-sound-dir")?),
+            "--locallow" => req.locallow_override = Some(take_opt(args, &mut i, "--locallow")?),
+            "--fetched-cache-dir" => {
+                req.fetched_cache_dir = Some(take_opt(args, &mut i, "--fetched-cache-dir")?)
+            }
+            "--no-local-list" => req.load_local_list = false,
             "--no-auto-cache" => req.auto_detect_windows_cache = false,
             "--index-media" => req.index_media = true,
             other => {
@@ -437,12 +547,12 @@ fn cmd_catalog(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
     Ok(())
 }
 
-fn cmd_search(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
+fn cmd_search(global: &GlobalOpts, args: &[String], cmd_name: &str) -> AssetResult<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: hbrip search [--kind addresses|bundles|objects|media] [--prefix <p>] \
-             [--glob <g>] [--text <q>] [--type <t>] [--label <l>] [--lang <l>] \
-             [--availability <a|remote_only|installed|cached|fetched|load_failed|missing>] \
+            "usage: hbrip {cmd_name} [--kind addresses|bundles|objects|media] [--source <ch>] \
+             [--prefix <p>] [--glob <g>] [--text <q>] [--type <t>] [--label <l>] [--lang <l>] \
+             [--availability <installed|cached|fetched|remote_only|load_failed|missing>] \
              [--status <s>] [--bundle-id <id>] [--version-id <id>] [--sort id|key|key_desc] \
              [--cursor <c>] [--limit <n>] [--json]"
         );
@@ -465,6 +575,7 @@ fn cmd_search(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
                     _ => return Err(AssetError::invalid_argument(format!("invalid --kind '{v}'"))),
                 };
             }
+            "--source" => q.source = Some(take_opt(args, &mut i, "--source")?),
             "--prefix" => q.prefix = Some(take_opt(args, &mut i, "--prefix")?),
             "--glob" => q.glob = Some(take_opt(args, &mut i, "--glob")?),
             "--text" => q.text = Some(take_opt(args, &mut i, "--text")?),
@@ -510,7 +621,7 @@ fn cmd_search(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
             other if !other.starts_with('-') && q.text.is_none() => q.text = Some(other.to_string()),
             other => {
                 return Err(AssetError::invalid_argument(format!(
-                    "unknown search option: {other}"
+                    "unknown {cmd_name} option: {other}"
                 )))
             }
         }
@@ -518,10 +629,8 @@ fn cmd_search(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
     }
 
     let core = build_core(&GlobalOpts {
-        data_dir: global.data_dir.clone(),
-        db_path: global.db_path.clone(),
-        json: global.json,
         read_only: true,
+        ..global.clone()
     })?;
     let page = core.query(q)?;
     if global.json {
@@ -533,9 +642,7 @@ fn cmd_search(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
                 item.id,
                 item.key,
                 item.asset_type.as_deref().unwrap_or("-"),
-                item.availability
-                    .map(|a| a.as_str())
-                    .unwrap_or("-"),
+                item.availability.map(|a| a.as_str()).unwrap_or("-"),
                 item.bundle_file.as_deref().unwrap_or("-"),
             );
         }
@@ -547,16 +654,20 @@ fn cmd_search(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
 }
 
 fn parse_asset_ref(args: &[String]) -> AssetResult<AssetRef> {
+    let mut source = "global".to_string();
     let mut key = None;
     let mut bundle_file = None;
     let mut media_path = None;
     let mut sf = None;
     let mut path_id: Option<i64> = None;
     let mut version_id: Option<i64> = None;
+    let mut internal_id = None;
+    let mut location_ordinal: Option<usize> = None;
 
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--source" => source = take_opt(args, &mut i, "--source")?,
             "--key" => key = Some(take_opt(args, &mut i, "--key")?),
             "--bundle" => bundle_file = Some(take_opt(args, &mut i, "--bundle")?),
             "--media" => media_path = Some(take_opt(args, &mut i, "--media")?),
@@ -573,6 +684,14 @@ fn parse_asset_ref(args: &[String]) -> AssetResult<AssetRef> {
                     take_opt(args, &mut i, "--version-id")?
                         .parse()
                         .map_err(|_| AssetError::invalid_argument("invalid --version-id"))?,
+                )
+            }
+            "--internal-id" => internal_id = Some(take_opt(args, &mut i, "--internal-id")?),
+            "--location-ordinal" => {
+                location_ordinal = Some(
+                    take_opt(args, &mut i, "--location-ordinal")?
+                        .parse()
+                        .map_err(|_| AssetError::invalid_argument("invalid --location-ordinal"))?,
                 )
             }
             other if !other.starts_with('-') && key.is_none() => key = Some(other.to_string()),
@@ -595,29 +714,30 @@ fn parse_asset_ref(args: &[String]) -> AssetResult<AssetRef> {
     };
 
     Ok(AssetRef {
-        source: "global".to_string(),
+        source,
         version_id,
         key,
         bundle_file,
         object,
         media_path,
+        internal_id,
+        location_ordinal,
     })
 }
 
 fn cmd_metadata(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: hbrip metadata [<asset-key>] [--key <k>] [--bundle <file>] \
-             [--media <path>] [--sf <cab> --path-id <i64>] [--version-id <id>] [--json]"
+            "usage: hbrip metadata [<asset-key>] [--source <ch>] [--key <k>] [--bundle <file>] \
+             [--media <path>] [--sf <cab> --path-id <i64>] [--internal-id <id>] \
+             [--location-ordinal <n>] [--version-id <id>] [--json]"
         );
         return Ok(());
     }
     let aref = parse_asset_ref(args)?;
     let core = build_core(&GlobalOpts {
-        data_dir: global.data_dir.clone(),
-        db_path: global.db_path.clone(),
-        json: global.json,
         read_only: true,
+        ..global.clone()
     })?;
     let meta = core.metadata(aref)?;
     if global.json {
@@ -644,23 +764,45 @@ fn cmd_metadata(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
 fn cmd_index(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         println!(
-            "usage:\n  hbrip index status [--json]\n  \
-             hbrip index build [--version-id <id>] [--bundle <file>...] [--limit <n>] \
-             [--mode background|balanced|performance] [--workers <n>] \
-             [--pause-when-game-running] [--sound <dir>] [--json]\n  \
-             hbrip index gc [--json]"
+            "usage:\n  hbrip index status [--version-id <id>] [--json]\n  \
+             hbrip index build [--version-id <id>] [--bundle <file>...] [--priority <file>...] \
+             [--limit <n>] [--mode background|balanced|performance] [--workers <n>] \
+             [--pause-when-game-running] [--include-failed] [--verify-digests] [--sound <dir>] [--json]\n  \
+             hbrip index gc [--vacuum] [--min-reclaimable <bytes>] [--json]\n  \
+             hbrip index vacuum [--min-reclaimable <bytes>] [--json]"
         );
         return Ok(());
     }
     match args[0].as_str() {
         "status" => {
+            if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+                println!("usage: hbrip index status [--version-id <id>] [--json]");
+                return Ok(());
+            }
+            let mut version_id: Option<i64> = None;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--version-id" => {
+                        version_id = Some(
+                            take_opt(args, &mut i, "--version-id")?
+                                .parse()
+                                .map_err(|_| AssetError::invalid_argument("invalid --version-id"))?,
+                        )
+                    }
+                    other => {
+                        return Err(AssetError::invalid_argument(format!(
+                            "unknown index status option: {other}"
+                        )))
+                    }
+                }
+                i += 1;
+            }
             let core = build_core(&GlobalOpts {
-                data_dir: global.data_dir.clone(),
-                db_path: global.db_path.clone(),
-                json: global.json,
                 read_only: true,
+                ..global.clone()
             })?;
-            let st = core.index_status()?;
+            let st = core.index_status_for_version(version_id)?;
             if global.json {
                 println!("{}", serde_json::to_string_pretty(&st).unwrap());
             } else {
@@ -680,6 +822,15 @@ fn cmd_index(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
             Ok(())
         }
         "build" => {
+            if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+                println!(
+                    "usage: hbrip index build [--version-id <id>] [--bundle <file>...] \
+                     [--priority <file>...] [--limit <n>] [--mode background|balanced|performance] \
+                     [--workers <n>] [--pause-when-game-running] [--include-failed] \
+                     [--verify-digests] [--sound <dir>] [--json]"
+                );
+                return Ok(());
+            }
             let mut req = IndexBuildRequest::default();
             let mut i = 1usize;
             while i < args.len() {
@@ -692,6 +843,9 @@ fn cmd_index(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
                         )
                     }
                     "--bundle" => req.bundle_files.push(take_opt(args, &mut i, "--bundle")?),
+                    "--priority" => req
+                        .priority_bundle_files
+                        .push(take_opt(args, &mut i, "--priority")?),
                     "--limit" => {
                         req.limit = Some(
                             take_opt(args, &mut i, "--limit")?
@@ -709,6 +863,8 @@ fn cmd_index(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
                         )
                     }
                     "--pause-when-game-running" => req.pause_when_game_running = true,
+                    "--include-failed" => req.include_failed = true,
+                    "--verify-digests" => req.verify_digests = true,
                     other => {
                         return Err(AssetError::invalid_argument(format!(
                             "unknown index build option: {other}"
@@ -723,19 +879,109 @@ fn cmd_index(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
                 println!("{}", serde_json::to_string_pretty(&summary).unwrap());
             } else {
                 println!(
-                    "L1 scan: scanned={} failed={} unsupported={} pending_remaining={}",
-                    summary.scanned, summary.failed, summary.unsupported, summary.pending_remaining
+                    "L1 scan: scanned={} failed={} unsupported={} pending_remaining={} bytes_read={}",
+                    summary.scanned,
+                    summary.failed,
+                    summary.unsupported,
+                    summary.pending_remaining,
+                    summary.bytes_read
                 );
             }
             Ok(())
         }
         "gc" => {
+            if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+                println!("usage: hbrip index gc [--vacuum] [--min-reclaimable <bytes>] [--json]");
+                return Ok(());
+            }
+            let mut do_vacuum = false;
+            let mut min_reclaim: u64 = 0;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--vacuum" => do_vacuum = true,
+                    "--min-reclaimable" => {
+                        min_reclaim = take_opt(args, &mut i, "--min-reclaimable")?
+                            .parse()
+                            .map_err(|_| {
+                                AssetError::invalid_argument("invalid --min-reclaimable")
+                            })?
+                    }
+                    other => {
+                        return Err(AssetError::invalid_argument(format!(
+                            "unknown index gc option: {other}"
+                        )))
+                    }
+                }
+                i += 1;
+            }
             let core = build_core(global)?;
             let removed = core.gc_unreachable()?;
-            if global.json {
-                println!("{}", serde_json::json!({ "gc_removed_bundles": removed }));
+            let vacuumed = if do_vacuum {
+                core.vacuum_if_safe(min_reclaim)?
             } else {
-                println!("gc removed {removed} unreachable bundle(s)");
+                false
+            };
+            let space = core.space_stats()?;
+            if global.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "gc_removed_bundles": removed,
+                        "vacuumed": vacuumed,
+                        "space": space,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!(
+                    "gc removed {removed} unreachable bundle(s) (vacuumed={vacuumed}, db={} bytes, reclaimable={} bytes)",
+                    space.total_bytes, space.reclaimable_bytes
+                );
+            }
+            Ok(())
+        }
+        "vacuum" => {
+            if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+                println!("usage: hbrip index vacuum [--min-reclaimable <bytes>] [--json]");
+                return Ok(());
+            }
+            let mut min_reclaim: u64 = 0;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--min-reclaimable" => {
+                        min_reclaim = take_opt(args, &mut i, "--min-reclaimable")?
+                            .parse()
+                            .map_err(|_| {
+                                AssetError::invalid_argument("invalid --min-reclaimable")
+                            })?
+                    }
+                    other => {
+                        return Err(AssetError::invalid_argument(format!(
+                            "unknown index vacuum option: {other}"
+                        )))
+                    }
+                }
+                i += 1;
+            }
+            let core = build_core(global)?;
+            let vacuumed = core.vacuum_if_safe(min_reclaim)?;
+            let space = core.space_stats()?;
+            if global.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "vacuumed": vacuumed,
+                        "space": space,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!(
+                    "vacuumed={vacuumed} (db={} bytes, reclaimable={} bytes)",
+                    space.total_bytes, space.reclaimable_bytes
+                );
             }
             Ok(())
         }
@@ -748,12 +994,14 @@ fn cmd_index(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
 fn cmd_preview(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: hbrip preview [<asset-key>] [--key <k>] [--bundle <file>] [--media <path>] \
-             [--max-dim <px>] [--raw-fallback] [--json]"
+            "usage: hbrip preview [<asset-key>] [--source <ch>] [--key <k>] [--bundle <file>] \
+             [--media <path>] [--sf <cab> --path-id <i64>] [--max-dim <px>] \
+             [--format <png|webp|wav|json>] [--raw-fallback] [--json]"
         );
         return Ok(());
     }
     let mut max_dim = 512u32;
+    let mut format: Option<String> = None;
     let mut allow_raw = false;
     let mut ref_args = Vec::new();
     let mut i = 0usize;
@@ -764,6 +1012,7 @@ fn cmd_preview(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
                     .parse()
                     .map_err(|_| AssetError::invalid_argument("invalid --max-dim"))?
             }
+            "--format" => format = Some(take_opt(args, &mut i, "--format")?),
             "--raw-fallback" => allow_raw = true,
             other => ref_args.push(other.to_string()),
         }
@@ -775,7 +1024,7 @@ fn cmd_preview(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
         &PreviewRequest {
             asset,
             max_dimension: max_dim,
-            format: None,
+            format,
             allow_raw_fallback: allow_raw,
         },
         None,
@@ -792,7 +1041,8 @@ fn cmd_preview(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
             res.file_path.as_deref().unwrap_or("-")
         );
         if let Some(txt) = &res.text_preview {
-            println!("--- text preview ---\n{}", &txt[..txt.len().min(600)]);
+            let preview_slice: String = txt.chars().take(600).collect();
+            println!("--- text preview ---\n{preview_slice}");
         }
     }
     Ok(())
@@ -802,11 +1052,13 @@ fn cmd_export(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
             "usage: hbrip export (--key <k>... | --bundle <file>... | --media <path>...) --out <dir> \
-             [--conflict error|overwrite|skip|rename] [--mesh glb|obj|both] \
-             [--audio-format wav|opus|vorbis|flac] [--raw] [--types <csv>] [--json]"
+             [--source <ch>] [--version-id <id>] [--conflict error|overwrite|skip|rename] \
+             [--mesh glb|obj|both] [--audio-format wav|opus|vorbis|flac] [--raw] [--types <csv>] [--json]"
         );
         return Ok(());
     }
+    let mut source = "global".to_string();
+    let mut version_id: Option<i64> = None;
     let mut assets = Vec::new();
     let mut output_dir: Option<String> = None;
     let mut conflict = ConflictPolicy::Error;
@@ -818,15 +1070,35 @@ fn cmd_export(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--key" => assets.push(AssetRef::by_key(take_opt(args, &mut i, "--key")?)),
-            "--bundle" => assets.push(AssetRef::by_bundle(take_opt(args, &mut i, "--bundle")?)),
+            "--source" => source = take_opt(args, &mut i, "--source")?,
+            "--version-id" => {
+                version_id = Some(
+                    take_opt(args, &mut i, "--version-id")?
+                        .parse()
+                        .map_err(|_| AssetError::invalid_argument("invalid --version-id"))?,
+                )
+            }
+            "--key" => {
+                let mut a = AssetRef::by_key(take_opt(args, &mut i, "--key")?);
+                a.source = source.clone();
+                a.version_id = version_id;
+                assets.push(a);
+            }
+            "--bundle" => {
+                let mut a = AssetRef::by_bundle(take_opt(args, &mut i, "--bundle")?);
+                a.source = source.clone();
+                a.version_id = version_id;
+                assets.push(a);
+            }
             "--media" => assets.push(AssetRef {
-                source: "global".to_string(),
-                version_id: None,
+                source: source.clone(),
+                version_id,
                 key: None,
                 bundle_file: None,
                 object: None,
                 media_path: Some(take_opt(args, &mut i, "--media")?),
+                internal_id: None,
+                location_ordinal: None,
             }),
             "--out" => output_dir = Some(take_opt(args, &mut i, "--out")?),
             "--conflict" => {
@@ -836,7 +1108,11 @@ fn cmd_export(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
                     "overwrite" => ConflictPolicy::Overwrite,
                     "skip" => ConflictPolicy::Skip,
                     "rename" => ConflictPolicy::Rename,
-                    _ => return Err(AssetError::invalid_argument(format!("invalid --conflict '{v}'"))),
+                    _ => {
+                        return Err(AssetError::invalid_argument(format!(
+                            "invalid --conflict '{v}'"
+                        )))
+                    }
                 };
             }
             "--mesh" => mesh_format = Some(take_opt(args, &mut i, "--mesh")?),
@@ -844,7 +1120,11 @@ fn cmd_export(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
             "--raw" => raw_only = true,
             "--types" => {
                 let v = take_opt(args, &mut i, "--types")?;
-                types.extend(v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+                types.extend(
+                    v.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                );
             }
             other => {
                 return Err(AssetError::invalid_argument(format!(
@@ -885,22 +1165,106 @@ fn cmd_export(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
     Ok(())
 }
 
+fn cmd_versions_diff(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "usage: hbrip versions diff --from <id> --to <id> [--limit <n>] [--no-l1] [--json]\n  \
+             (alias: hbrip diff [--from] <id> [--to] <id> [--limit <n>] [--no-l1] [--json])"
+        );
+        return Ok(());
+    }
+    let mut from_v: Option<i64> = None;
+    let mut to_v: Option<i64> = None;
+    let mut limit = 100usize;
+    let mut include_l1 = true;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--from" => {
+                from_v = Some(
+                    take_opt(args, &mut i, "--from")?
+                        .parse()
+                        .map_err(|_| AssetError::invalid_argument("invalid --from"))?,
+                )
+            }
+            "--to" => {
+                to_v = Some(
+                    take_opt(args, &mut i, "--to")?
+                        .parse()
+                        .map_err(|_| AssetError::invalid_argument("invalid --to"))?,
+                )
+            }
+            "--limit" => {
+                limit = take_opt(args, &mut i, "--limit")?
+                    .parse()
+                    .map_err(|_| AssetError::invalid_argument("invalid --limit"))?
+            }
+            "--no-l1" => include_l1 = false,
+            "--include-l1" => include_l1 = true,
+            other if !other.starts_with('-') => {
+                let parsed: i64 = other.parse().map_err(|_| {
+                    AssetError::invalid_argument(format!("invalid version id '{other}'"))
+                })?;
+                if from_v.is_none() {
+                    from_v = Some(parsed);
+                } else if to_v.is_none() {
+                    to_v = Some(parsed);
+                } else {
+                    return Err(AssetError::invalid_argument(format!(
+                        "unexpected positional argument '{other}'"
+                    )));
+                }
+            }
+            other => {
+                return Err(AssetError::invalid_argument(format!(
+                    "unknown versions diff option: {other}"
+                )))
+            }
+        }
+        i += 1;
+    }
+    let fv = from_v.ok_or_else(|| AssetError::invalid_argument("missing --from"))?;
+    let tv = to_v.ok_or_else(|| AssetError::invalid_argument("missing --to"))?;
+    let core = build_core(&GlobalOpts {
+        read_only: true,
+        ..global.clone()
+    })?;
+    let diff = core.versions_diff_with_options(fv, tv, limit, include_l1)?;
+    if global.json {
+        println!("{}", serde_json::to_string_pretty(&diff).unwrap());
+    } else {
+        println!(
+            "diff v{fv} -> v{tv}: bundles +{} -{} ~{} (={}); addresses +{} -{} ~{}",
+            diff.bundles_added.len(),
+            diff.bundles_removed.len(),
+            diff.bundles_changed.len(),
+            diff.bundles_unchanged,
+            diff.addresses_added,
+            diff.addresses_removed,
+            diff.addresses_changed
+        );
+    }
+    Ok(())
+}
+
 fn cmd_versions(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         println!(
             "usage:\n  hbrip versions list [--json]\n  \
-             hbrip versions diff --from <id> --to <id> [--limit <n>] [--json]"
+             hbrip versions diff --from <id> --to <id> [--limit <n>] [--no-l1] [--json]"
         );
         return Ok(());
     }
-    let core = build_core(&GlobalOpts {
-        data_dir: global.data_dir.clone(),
-        db_path: global.db_path.clone(),
-        json: global.json,
-        read_only: true,
-    })?;
     match args[0].as_str() {
         "list" => {
+            if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+                println!("usage: hbrip versions list [--json]");
+                return Ok(());
+            }
+            let core = build_core(&GlobalOpts {
+                read_only: true,
+                ..global.clone()
+            })?;
             let list = core.versions_list()?;
             if global.json {
                 println!("{}", serde_json::to_string_pretty(&list).unwrap());
@@ -919,59 +1283,7 @@ fn cmd_versions(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
             }
             Ok(())
         }
-        "diff" => {
-            let mut from_v: Option<i64> = None;
-            let mut to_v: Option<i64> = None;
-            let mut limit = 100usize;
-            let mut i = 1usize;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--from" => {
-                        from_v = Some(
-                            take_opt(args, &mut i, "--from")?
-                                .parse()
-                                .map_err(|_| AssetError::invalid_argument("invalid --from"))?,
-                        )
-                    }
-                    "--to" => {
-                        to_v = Some(
-                            take_opt(args, &mut i, "--to")?
-                                .parse()
-                                .map_err(|_| AssetError::invalid_argument("invalid --to"))?,
-                        )
-                    }
-                    "--limit" => {
-                        limit = take_opt(args, &mut i, "--limit")?
-                            .parse()
-                            .map_err(|_| AssetError::invalid_argument("invalid --limit"))?
-                    }
-                    other => {
-                        return Err(AssetError::invalid_argument(format!(
-                            "unknown versions diff option: {other}"
-                        )))
-                    }
-                }
-                i += 1;
-            }
-            let fv = from_v.ok_or_else(|| AssetError::invalid_argument("missing --from"))?;
-            let tv = to_v.ok_or_else(|| AssetError::invalid_argument("missing --to"))?;
-            let diff = core.versions_diff(fv, tv, limit)?;
-            if global.json {
-                println!("{}", serde_json::to_string_pretty(&diff).unwrap());
-            } else {
-                println!(
-                    "diff v{fv} -> v{tv}: bundles +{} -{} ~{} (={}); addresses +{} -{} ~{}",
-                    diff.bundles_added.len(),
-                    diff.bundles_removed.len(),
-                    diff.bundles_changed.len(),
-                    diff.bundles_unchanged,
-                    diff.addresses_added,
-                    diff.addresses_removed,
-                    diff.addresses_changed
-                );
-            }
-            Ok(())
-        }
+        "diff" => cmd_versions_diff(global, &args[1..]),
         other => Err(AssetError::invalid_argument(format!(
             "unknown versions subcommand '{other}'"
         ))),
@@ -983,27 +1295,35 @@ fn cmd_masterdata(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
         println!(
             "usage:\n  hbrip masterdata schema [--schema <path>] [--json]\n  \
              hbrip masterdata tables [--schema <path>] [--json]\n  \
-             hbrip masterdata query --table <name> [--raw-file <file>] [--field <f>] [--contains <q>] [--equals <v>] [--format json|csv] [--limit <n>] [--offset <n>] [--schema <path>] [--json]\n  \
+             hbrip masterdata query --table <name> [--raw-file <file>] [--source <ch>] [--lang <l>] [--version-id <id>] [--field <f>] [--contains <q>] [--equals <v>] [--format json|csv] [--limit <n>] [--offset <n>] [--schema <path>] [--json]\n  \
              hbrip masterdata diff --table <name> --old <file> --new <file> [--id-field <f>] [--schema <path>] [--json]"
         );
         return Ok(());
     }
-    let core = build_core(&GlobalOpts {
-        data_dir: global.data_dir.clone(),
-        db_path: global.db_path.clone(),
-        json: global.json,
-        read_only: true,
-    })?;
     match args[0].as_str() {
         "schema" | "tables" => {
+            if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+                println!("usage: hbrip masterdata {} [--schema <path>] [--json]", args[0]);
+                return Ok(());
+            }
             let mut schema_opt = None;
             let mut i = 1usize;
             while i < args.len() {
-                if args[i] == "--schema" {
-                    schema_opt = Some(take_opt(args, &mut i, "--schema")?);
+                match args[i].as_str() {
+                    "--schema" => schema_opt = Some(take_opt(args, &mut i, "--schema")?),
+                    other => {
+                        return Err(AssetError::invalid_argument(format!(
+                            "unknown masterdata {} option: {other}",
+                            args[0]
+                        )))
+                    }
                 }
                 i += 1;
             }
+            let core = build_core(&GlobalOpts {
+                read_only: true,
+                ..global.clone()
+            })?;
             let sp = core.resolve_master_schema_path(schema_opt.as_deref())?;
             let sch = MasterSchema::from_file(&sp)?;
             if args[0] == "schema" {
@@ -1033,9 +1353,20 @@ fn cmd_masterdata(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
             Ok(())
         }
         "query" => {
+            if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+                println!(
+                    "usage: hbrip masterdata query --table <name> [--raw-file <file>] \
+                     [--source <ch>] [--lang <l>] [--version-id <id>] [--field <f>] \
+                     [--contains <q>] [--equals <v>] [--format json|csv] [--limit <n>] \
+                     [--offset <n>] [--schema <path>] [--json]"
+                );
+                return Ok(());
+            }
             let mut req = MasterdataQueryRequest {
                 table: String::new(),
                 version_id: None,
+                source: None,
+                language: None,
                 field: None,
                 contains: None,
                 equals: None,
@@ -1050,6 +1381,15 @@ fn cmd_masterdata(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
                 match args[i].as_str() {
                     "--table" => req.table = take_opt(args, &mut i, "--table")?,
                     "--raw-file" => req.raw_file = Some(take_opt(args, &mut i, "--raw-file")?),
+                    "--source" => req.source = Some(take_opt(args, &mut i, "--source")?),
+                    "--lang" => req.language = Some(take_opt(args, &mut i, "--lang")?),
+                    "--version-id" => {
+                        req.version_id = Some(
+                            take_opt(args, &mut i, "--version-id")?
+                                .parse()
+                                .map_err(|_| AssetError::invalid_argument("invalid --version-id"))?,
+                        )
+                    }
                     "--field" => req.field = Some(take_opt(args, &mut i, "--field")?),
                     "--contains" => req.contains = Some(take_opt(args, &mut i, "--contains")?),
                     "--equals" => req.equals = Some(take_opt(args, &mut i, "--equals")?),
@@ -1078,6 +1418,10 @@ fn cmd_masterdata(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
                     "masterdata query requires --table <name>",
                 ));
             }
+            let core = build_core(&GlobalOpts {
+                read_only: true,
+                ..global.clone()
+            })?;
             let out = core.masterdata_query(&req)?;
             if req.format.as_deref() == Some("csv") && !global.json {
                 if let Some(csv) = out.get("csv").and_then(|v| v.as_str()) {
@@ -1089,6 +1433,13 @@ fn cmd_masterdata(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
             Ok(())
         }
         "diff" => {
+            if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+                println!(
+                    "usage: hbrip masterdata diff --table <name> --old <file> --new <file> \
+                     [--id-field <f>] [--schema <path>] [--json]"
+                );
+                return Ok(());
+            }
             let mut table = String::new();
             let mut old_p = None;
             let mut new_p = None;
@@ -1115,6 +1466,10 @@ fn cmd_masterdata(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
             if table.is_empty() {
                 return Err(AssetError::invalid_argument("missing --table"));
             }
+            let core = build_core(&GlobalOpts {
+                read_only: true,
+                ..global.clone()
+            })?;
             let diff =
                 core.masterdata_diff_files(&table, &old_p, &new_p, &id_field, schema_p.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&diff).unwrap());
@@ -1136,6 +1491,10 @@ fn cmd_media(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
     }
     match args[0].as_str() {
         "info" => {
+            if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+                println!("usage: hbrip media info <file> [--json]");
+                return Ok(());
+            }
             let p = args
                 .get(1)
                 .ok_or_else(|| AssetError::invalid_argument("media info requires <file>"))?;
@@ -1155,6 +1514,10 @@ fn cmd_media(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
             Ok(())
         }
         "scan" => {
+            if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+                println!("usage: hbrip media scan <sound-dir> [--limit <n>] [--json]");
+                return Ok(());
+            }
             let dir = args
                 .get(1)
                 .ok_or_else(|| AssetError::invalid_argument("media scan requires <sound-dir>"))?;
@@ -1193,16 +1556,24 @@ fn cmd_cdn(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         println!(
             "usage:\n  hbrip cdn fetch (--key <k>... | --bundle <file>...) --allow-cdn \
-             [--confirm-batch] [--version-id <id>] [--base-url <url>] [--json]\n  \
+             [--confirm-batch] [--version-id <id>] [--base-url <url>] \
+             [--max-bytes <n>] [--rate-limit <bytes/s>] [--concurrency <n>] [--json]\n  \
              hbrip cdn fetch-catalog --asset-version <ver> --asset-hash <hex> --allow-cdn \
              [--channel <ch>] [--base-url <url>] [--json]\n\
              note: CDN fetch directly accesses official CDN without game credentials and is disabled by default."
         );
         return Ok(());
     }
-    let core = build_core(global)?;
     match args[0].as_str() {
         "fetch" => {
+            if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+                println!(
+                    "usage: hbrip cdn fetch (--key <k>... | --bundle <file>...) --allow-cdn \
+                     [--confirm-batch] [--version-id <id>] [--base-url <url>] \
+                     [--max-bytes <n>] [--rate-limit <bytes/s>] [--concurrency <n>] [--json]"
+                );
+                return Ok(());
+            }
             let mut req = CdnFetchBundlesRequest {
                 version_id: None,
                 asset_keys: Vec::new(),
@@ -1210,6 +1581,9 @@ fn cmd_cdn(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
                 confirm_batch: false,
                 enable_cdn: false,
                 override_base_url: None,
+                max_total_bytes: None,
+                max_bytes_per_sec: None,
+                max_concurrency: None,
             };
             let mut i = 1usize;
             while i < args.len() {
@@ -1218,12 +1592,37 @@ fn cmd_cdn(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
                     "--bundle" => req.bundle_files.push(take_opt(args, &mut i, "--bundle")?),
                     "--allow-cdn" => req.enable_cdn = true,
                     "--confirm-batch" => req.confirm_batch = true,
-                    "--base-url" => req.override_base_url = Some(take_opt(args, &mut i, "--base-url")?),
+                    "--base-url" => {
+                        req.override_base_url = Some(take_opt(args, &mut i, "--base-url")?)
+                    }
                     "--version-id" => {
                         req.version_id = Some(
                             take_opt(args, &mut i, "--version-id")?
                                 .parse()
                                 .map_err(|_| AssetError::invalid_argument("invalid --version-id"))?,
+                        )
+                    }
+                    "--max-bytes" => {
+                        req.max_total_bytes = Some(
+                            take_opt(args, &mut i, "--max-bytes")?
+                                .parse()
+                                .map_err(|_| AssetError::invalid_argument("invalid --max-bytes"))?,
+                        )
+                    }
+                    "--rate-limit" => {
+                        req.max_bytes_per_sec = Some(
+                            take_opt(args, &mut i, "--rate-limit")?
+                                .parse()
+                                .map_err(|_| AssetError::invalid_argument("invalid --rate-limit"))?,
+                        )
+                    }
+                    "--concurrency" => {
+                        req.max_concurrency = Some(
+                            take_opt(args, &mut i, "--concurrency")?
+                                .parse()
+                                .map_err(|_| {
+                                    AssetError::invalid_argument("invalid --concurrency")
+                                })?,
                         )
                     }
                     other => {
@@ -1234,6 +1633,7 @@ fn cmd_cdn(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
                 }
                 i += 1;
             }
+            let core = build_core(global)?;
             let summary = core.cdn_fetch_sync(&req, None)?;
             if global.json {
                 println!("{}", serde_json::to_string_pretty(&summary).unwrap());
@@ -1254,6 +1654,13 @@ fn cmd_cdn(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
             Ok(())
         }
         "fetch-catalog" => {
+            if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+                println!(
+                    "usage: hbrip cdn fetch-catalog --asset-version <ver> --asset-hash <hex> \
+                     --allow-cdn [--channel <ch>] [--base-url <url>] [--json]"
+                );
+                return Ok(());
+            }
             let mut channel = "global".to_string();
             let mut ver = String::new();
             let mut hash = String::new();
@@ -1280,6 +1687,7 @@ fn cmd_cdn(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
                     "cdn fetch-catalog requires --asset-version and --asset-hash",
                 ));
             }
+            let core = build_core(global)?;
             let path = core.fetch_historical_catalog_sync(
                 &channel,
                 &ver,
@@ -1306,9 +1714,10 @@ fn cmd_cdn(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
 fn cmd_server(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage:\n  hbrip server [--stdio]\n  \
-             hbrip server --listen [<pipe-or-socket>]\n  \
-             hbrip server --ping [<pipe-or-socket>]"
+            "usage:\n  hbrip serve [--stdio]\n  \
+             hbrip serve --listen [<pipe-or-socket>]\n  \
+             hbrip serve --ping [<pipe-or-socket>]\n  \
+             (alias: hbrip server ...)"
         );
         return Ok(());
     }
@@ -1346,11 +1755,13 @@ fn cmd_components(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
     }
     match args[0].as_str() {
         "status" => {
+            if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+                println!("usage: hbrip components status [--json]");
+                return Ok(());
+            }
             let core = build_core(&GlobalOpts {
-                data_dir: global.data_dir.clone(),
-                db_path: global.db_path.clone(),
-                json: global.json,
                 read_only: true,
+                ..global.clone()
             })?;
             let hello = core.system_hello();
             if global.json {
@@ -1373,6 +1784,10 @@ fn cmd_components(global: &GlobalOpts, args: &[String]) -> AssetResult<()> {
             Ok(())
         }
         "install" => {
+            if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+                println!("usage: hbrip components install <component.zip> [--json]");
+                return Ok(());
+            }
             let archive = args.get(1).ok_or_else(|| {
                 AssetError::invalid_argument("components install requires <component.zip>")
             })?;
@@ -1400,10 +1815,14 @@ fn run_native_self_check() -> AssetResult<serde_json::Value> {
     let enc = encrypt_local_assets_json(&["check.bundle".to_string()], true);
     let (dec, _) = decrypt_local_assets_bytes(&enc)?;
     if !dec.contains("check.bundle") {
-        return Err(AssetError::internal("AES-128-CBC local_assets self-check failed"));
+        return Err(AssetError::internal(
+            "AES-128-CBC local_assets self-check failed",
+        ));
     }
     if DEFAULT_HCA_KEYCODE != 7_355_875_239_102_698_567u64 {
-        return Err(AssetError::internal("CRIWARE HCA keycode self-check failed"));
+        return Err(AssetError::internal(
+            "CRIWARE HCA keycode self-check failed",
+        ));
     }
 
     let tmp_dir = env::temp_dir().join(format!("hbrip-self-check-{}", std::process::id()));
@@ -1417,11 +1836,15 @@ fn run_native_self_check() -> AssetResult<serde_json::Value> {
     let hello = core.system_hello();
     let schema_status = match core.resolve_master_schema_path(None) {
         Ok(sp) => {
-            let sch = MasterSchema::from_file(&sp)?;
+            let sch = MasterSchema::from_file(&sp).inspect_err(|_| {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+            })?;
             let st = sch.status();
             if st.class_count == 0 || st.table_count == 0 {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
-                return Err(AssetError::internal("MasterBin schema has zero tables/classes"));
+                return Err(AssetError::internal(
+                    "MasterBin schema has zero tables/classes",
+                ));
             }
             Some(serde_json::json!({
                 "classes": st.class_count,
@@ -1429,7 +1852,11 @@ fn run_native_self_check() -> AssetResult<serde_json::Value> {
                 "sha256": st.sha256,
             }))
         }
-        Err(_) => None,
+        Err(e) if e.code == AssetErrorCode::ComponentMissing => None,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(e);
+        }
     };
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
@@ -1442,4 +1869,57 @@ fn run_native_self_check() -> AssetResult<serde_json::Value> {
         "aes_local_assets_ok": true,
         "masterbin_schema": schema_status,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn legacy_routing_handles_flags_and_unknown_commands() {
+        // Legacy commands & flags delegate
+        assert!(should_delegate_legacy(&s(&["unpack", "a", "b"])));
+        assert!(should_delegate_legacy(&s(&["advanced", "catalog"])));
+        assert!(should_delegate_legacy(&s(&["index", "--game", "g"])));
+        assert!(should_delegate_legacy(&s(&["index", "--aa", "aa"])));
+        assert!(should_delegate_legacy(&s(&["index", "--status"])));
+        assert!(should_delegate_legacy(&s(&["index", "--gc"])));
+        assert!(should_delegate_legacy(&s(&["index", "--db", "x.db", "--status"])));
+        assert!(should_delegate_legacy(&s(&["index", "build", "--bundles=a"])));
+        assert!(should_delegate_legacy(&s(&["media", "--sound", "s", "--out", "o"])));
+        assert!(should_delegate_legacy(&s(&["media", "scan", "s", "--ledger=l"])));
+        assert!(should_delegate_legacy(&s(&["catalog", "--out=dir"])));
+        assert!(should_delegate_legacy(&s(&["catalog", "--resource-locations"])));
+        assert!(should_delegate_legacy(&s(&["game_dir", "out_dir"])));
+
+        // Native commands stay native (zero Python!)
+        assert!(!should_delegate_legacy(&s(&["discover"])));
+        assert!(!should_delegate_legacy(&s(&["browse", "--prefix", "Assets/"])));
+        assert!(!should_delegate_legacy(&s(&["diff", "--from", "1", "--to", "2"])));
+        assert!(!should_delegate_legacy(&s(&["serve", "--stdio"])));
+        assert!(!should_delegate_legacy(&s(&["index", "status"])));
+        assert!(!should_delegate_legacy(&s(&["index", "build", "--limit", "10"])));
+        assert!(!should_delegate_legacy(&s(&["index", "gc", "--vacuum"])));
+        assert!(!should_delegate_legacy(&s(&["index", "vacuum"])));
+        assert!(!should_delegate_legacy(&s(&["media", "info", "a.acb"])));
+        assert!(!should_delegate_legacy(&s(&["catalog", "--no-local-list"])));
+
+        // Single unknown command typo must NOT delegate to Python
+        assert!(!should_delegate_legacy(&s(&["definitely_not_a_cmd_xyz"])));
+    }
+
+    #[test]
+    fn leading_globals_extracted_before_legacy_check() {
+        let (g, rest) =
+            split_leading_globals(&s(&["--data-dir", "my_data", "--json", "index", "--status"]))
+                .unwrap();
+        assert_eq!(g.data_dir, Some(PathBuf::from("my_data")));
+        assert!(g.json);
+        assert_eq!(rest, s(&["index", "--status"]));
+        assert!(should_delegate_legacy(&rest));
+    }
 }

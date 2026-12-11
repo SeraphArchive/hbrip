@@ -479,15 +479,16 @@ def test_worker_dynamic_allow_roots_and_scan_bundle_serialization(tmp_path):
         assert r_allow["ok"] is True
         assert r_allow["result"]["allowed_roots_count"] == 2
 
-        # Now scan_bundle reaches UnityPy and returns a JSON-serializable response (no TypeError!)
+        # Now scan_bundle reaches UnityPy and rejects corrupt/non-bundle bytes
+        # with unsupported_format (P0-5: never silently mark corrupt files indexed!)
         r_scan = rpc({
             "protocol": "1.0",
             "id": "4",
             "method": "scan_bundle",
             "params": {"path": str(b_file)},
         })
-        assert r_scan["ok"] is True
-        assert isinstance(r_scan["result"]["scan"]["serialized_files"], list)
+        assert r_scan["ok"] is False
+        assert r_scan["error"]["code"] == "unsupported_format"
 
         rpc({"protocol": "1.0", "id": "5", "method": "shutdown", "params": {}})
     finally:
@@ -630,3 +631,359 @@ def test_python_rust_sqlite_interop_idempotent_l0_and_sound_export(tmp_path):
     bg_doc = json.loads(res_bg.stdout)
     assert bg_doc["paused"] is True
     assert bg_doc["scanned"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 3. P0/P1 Regression & Full RPC / CLI / Worker / Component Coverage
+# ---------------------------------------------------------------------------
+
+def test_worker_fail_closed_and_cjk_unicode_roundtrip(tmp_path):
+    """Verify PathGuard is fail-closed when allowed_roots is empty and handles CJK paths."""
+    cjk_dir = tmp_path / "测试_日本語_目录"
+    cjk_dir.mkdir()
+    sample = cjk_dir / "サンプル.bundle"
+    sample.write_bytes(b"not-a-unity-bundle")
+
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    proc = subprocess.Popen(
+        [sys.executable, str(WORKER_SCRIPT)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        env=env,
+    )
+    assert proc.stdin and proc.stdout
+    try:
+        def rpc(obj: dict) -> dict:
+            proc.stdin.write(json.dumps(obj, ensure_ascii=True) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            assert line
+            return json.loads(line)
+
+        # Fail-closed when hello supplies empty allowed_roots
+        r1 = rpc({
+            "protocol": "1.0",
+            "id": "1",
+            "method": "hello",
+            "params": {"allowed_roots": []},
+        })
+        assert r1["ok"] is True
+
+        r_denied = rpc({
+            "protocol": "1.0",
+            "id": "2",
+            "method": "scan_bundle",
+            "params": {"path": str(sample)},
+        })
+        assert r_denied["ok"] is False
+        assert r_denied["error"]["code"] == "invalid_argument"
+
+        # Allow CJK directory and ensure UTF-8 round-trip works cleanly
+        r_allow = rpc({
+            "protocol": "1.0",
+            "id": "3",
+            "method": "allow_roots",
+            "params": {"allowed_roots": [str(cjk_dir)]},
+        })
+        assert r_allow["ok"] is True
+
+        r_scan = rpc({
+            "protocol": "1.0",
+            "id": "4",
+            "method": "scan_bundle",
+            "params": {"path": str(sample)},
+        })
+        assert r_scan["ok"] is False
+        assert r_scan["error"]["code"] == "unsupported_format"
+
+        rpc({"protocol": "1.0", "id": "5", "method": "shutdown", "params": {}})
+    finally:
+        proc.wait(timeout=10)
+
+
+def test_rpc_stdio_full_method_matrix(tmp_path):
+    """Exercise all 14+ Design 03 §5 JSON-RPC methods over `hbrip serve --stdio`."""
+    from hbrip.local_assets import sound_file_hash_name
+    from tests.test_asset_index_engine import _build_catalog_v
+
+    exe = _require_rust_cli()
+    data_dir = tmp_path / "rpc_data"
+    game_root = tmp_path / "HeavenBurnsRed"
+    aa = game_root / "HeavenBurnsRed_Data" / "StreamingAssets" / "aa"
+    sw = aa / "StandaloneWindows64"
+    sound = game_root / "HeavenBurnsRed_Data" / "StreamingAssets" / "Sound"
+    sw.mkdir(parents=True)
+    sound.mkdir(parents=True)
+
+    (sw / "b1.bundle").write_bytes(b"UnityFS\x00dummy")
+    (sound / sound_file_hash_name("Sound/BGM_01.acb")).write_bytes(b"@UTF" + b"\x00" * 60)
+
+    raw_cat1 = _build_catalog_v(
+        [("b1.bundle", "bn_1", "11" * 16, 100), ("s1.bundle", "bn_s1", "22" * 16, 200)],
+        [("Assets/A.bytes", ["b1.bundle"]), ("Sound/BGM_01.acb", ["s1.bundle"])],
+        bhash="bh1",
+    )
+    (aa / "catalog.bin").write_bytes(raw_cat1)
+    h1 = "aaaa1111" * 5
+    (aa / "settings.json").write_text(
+        json.dumps({
+            "m_CatalogLocations": [
+                {"m_InternalId": f"https://assets/6.13.5/StandaloneWindows64/catalog_{h1}.hash"}
+            ]
+        }),
+        encoding="utf-8",
+    )
+
+    schema = ROOT / "hbrip" / "masterbin_schema.json"
+    export_out = tmp_path / "rpc_export"
+
+    proc = subprocess.Popen(
+        [str(exe), "--data-dir", str(data_dir), "serve", "--stdio"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.stdin and proc.stdout
+    try:
+        events: list[dict] = []
+
+        def rpc(req_id, method: str, params=None) -> dict:
+            payload = {"jsonrpc": "2.0", "id": req_id, "method": method}
+            if params is not None:
+                payload["params"] = params
+            proc.stdin.write(json.dumps(payload) + "\n")
+            proc.stdin.flush()
+            while True:
+                line = proc.stdout.readline()
+                assert line, f"RPC server closed stdout; stderr={proc.stderr.read() if proc.stderr else ''}"
+                msg = json.loads(line)
+                if msg.get("method") == "jobs/event":
+                    events.append(msg)
+                    continue
+                if msg.get("id") == req_id:
+                    return msg
+
+        # 1. system/hello + protocol check
+        r = rpc(1, "system/hello", {"protocol_version": "1.0"})
+        assert r["result"]["protocol_version"] == "1.0"
+        r_bad = rpc(2, "system/hello", {"protocol_version": "9.0"})
+        assert r_bad["error"]["data"]["code"] == "protocol_mismatch"
+
+        # 2. installation/discover
+        r = rpc(3, "installation/discover", {"hints": [str(game_root)]})
+        assert any(pathlib.Path(x["game_root"]).resolve() == game_root.resolve() for x in r["result"])
+
+        # 3. catalog/open (Sound/ must be marked installed, NOT missing!)
+        r = rpc(4, "catalog/open", {
+            "game_root": str(game_root),
+            "asset_state": {"local_asset_hash": h1, "channel": "global"},
+            "auto_detect_windows_cache": False,
+            "load_local_list": False,
+            "index_media": True,
+        })
+        assert r["result"]["l0"]["version_id"] == 1
+        avail = r["result"]["l0"]["availability_counts"]
+        assert avail.get("installed", 0) == 2
+        assert avail.get("missing", 0) == 0
+
+        # 4. index/status & versions/list & versions/diff
+        r = rpc(5, "index/status", {"version_id": 1})
+        assert r["result"]["address_count"] == 2
+        r = rpc(6, "versions/list")
+        assert len(r["result"]) == 1
+        r = rpc(7, "versions/diff", {"from_version": 1, "to_version": 1, "include_l1": False})
+        assert r["result"]["bundles_unchanged"] == 2
+
+        # 5. assets/search & assets/metadata (Sound/ and Bundle)
+        r = rpc(8, "assets/search", {"kind": "addresses", "sort": "key_asc", "limit": 10})
+        assert len(r["result"]["items"]) == 2, r
+        r = rpc(9, "assets/metadata", {"key": "Sound/BGM_01.acb"})
+        assert r["result"]["availability"] == "installed"
+
+        # 6. assets/preview (sync on Sound/ media -> zero Python)
+        r = rpc(10, "assets/preview", {"sync": True, "asset": {"key": "Sound/BGM_01.acb"}})
+        assert r["result"]["kind"] == "media", r
+
+        # 7. jobs/subscribe, assets/export (async), jobs/list, jobs/get, jobs/cancel
+        r = rpc(11, "jobs/subscribe")
+        assert r["result"]["subscribed"] is True
+        r_exp = rpc(12, "assets/export", {
+            "assets": [{"key": "Sound/BGM_01.acb"}],
+            "output_dir": str(export_out),
+            "raw_only": True,
+        })
+        jid = r_exp["result"]["job_id"]
+        # Wait for async export job to finish
+        rj = None
+        for _ in range(50):
+            rj = rpc(13, "jobs/get", {"job_id": jid})
+            if rj["result"]["status"] in ("succeeded", "failed", "cancelled"):
+                break
+            time.sleep(0.05)
+        assert rj is not None and rj["result"]["status"] == "succeeded", rj
+        assert (export_out / "Sound" / "BGM_01.acb").is_file()
+        assert len(events) >= 1, "expected jobs/event notifications for async export"
+
+        r = rpc(14, "jobs/list")
+        assert any(j["id"] == jid for j in r["result"])
+        r = rpc(15, "jobs/cancel", {"job_id": jid})
+        assert r["result"]["id"] == jid
+
+        # 8. masterdata/schema & index/build & index/gc & cdn/fetch (disabled by default)
+        r = rpc(16, "masterdata/schema", {"schema_path": str(schema)})
+        assert r["result"]["table_count"] > 50
+        r = rpc(17, "index/build", {"version_id": 1, "limit": 0})
+        assert "job_id" in r["result"]
+        r = rpc(18, "index/gc", {"vacuum": False})
+        assert "gc_removed_bundles" in r["result"]
+        r_cdn = rpc(19, "cdn/fetch", {"bundle_files": ["b1.bundle"], "enable_cdn": False})
+        assert "job_id" in r_cdn["result"]
+        r = rpc(20, "jobs/unsubscribe")
+        assert r["result"]["subscribed"] is False
+
+        # 9. system/shutdown
+        r = rpc(21, "system/shutdown")
+        assert r["result"]["shutting_down"] is True
+    finally:
+        if proc.stdin:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        proc.wait(timeout=15)
+    assert proc.returncode == 0
+
+
+def test_native_browse_diff_nested_help_and_unknown_cmd(tmp_path):
+    """Verify zero-Python browse/diff/serve, nested --help, and unknown command exit code 2."""
+    exe = _require_rust_cli()
+    env = os.environ.copy()
+    env["HBRIP_PYTHON"] = str(tmp_path / "no-python-here")
+    data_dir = tmp_path / "cli_data"
+
+    # Unknown single-word command must fail natively with exit 2 (not component_missing)
+    bad = subprocess.run(
+        [str(exe), "--data-dir", str(data_dir), "--json", "not_a_real_command_xyz"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=10,
+    )
+    assert bad.returncode == 2
+    assert json.loads(bad.stdout)["error"]["code"] == "invalid_argument"
+
+    # Native zero-Python commands & nested --help flags must all succeed with exit 0
+    for argv in [
+        ["browse", "--help"],
+        ["diff", "--help"],
+        ["serve", "--help"],
+        ["index", "build", "--help"],
+        ["index", "gc", "--help"],
+        ["index", "vacuum", "--help"],
+        ["versions", "diff", "--help"],
+        ["masterdata", "query", "--help"],
+        ["media", "scan", "--help"],
+        ["cdn", "fetch", "--help"],
+        ["components", "install", "--help"],
+    ]:
+        res = subprocess.run(
+            [str(exe), "--data-dir", str(data_dir), *argv],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+        )
+        assert res.returncode == 0, f"{argv} failed: {res.stderr} {res.stdout}"
+        assert "usage:" in res.stdout.lower()
+
+
+def test_component_install_rejects_undeclared_extra_files_and_bad_platform(tmp_path):
+    """Verify P1-18 strict component manifest validation."""
+    exe = _require_rust_cli()
+    data_dir = tmp_path / "comp_data"
+    payload = b"legit"
+
+    # 1. Extra undeclared file in zip must be rejected
+    extra_zip = tmp_path / "extra.zip"
+    manifest = {
+        "name": "tool-extra",
+        "version": "1.0.0",
+        "platform": "any",
+        "files": {"bin/a.txt": hashlib.sha256(payload).hexdigest()},
+    }
+    with zipfile.ZipFile(extra_zip, "w") as zf:
+        zf.writestr("component.json", json.dumps(manifest))
+        zf.writestr("bin/a.txt", payload)
+        zf.writestr("bin/sneaky.exe", b"undeclared")
+
+    r1 = subprocess.run(
+        [str(exe), "--data-dir", str(data_dir), "--json", "components", "install", str(extra_zip)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert r1.returncode != 0
+    assert json.loads(r1.stdout)["error"]["code"] == "integrity_error"
+
+    # 2. Wrong platform must be rejected
+    bad_plat_zip = tmp_path / "bad_plat.zip"
+    bad_manifest = {
+        "name": "tool-plat",
+        "version": "1.0.0",
+        "platform": "plan9-riscv64",
+        "files": {"bin/a.txt": hashlib.sha256(payload).hexdigest()},
+    }
+    with zipfile.ZipFile(bad_plat_zip, "w") as zf:
+        zf.writestr("component.json", json.dumps(bad_manifest))
+        zf.writestr("bin/a.txt", payload)
+
+    r2 = subprocess.run(
+        [str(exe), "--data-dir", str(data_dir), "--json", "components", "install", str(bad_plat_zip)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert r2.returncode != 0
+    assert json.loads(r2.stdout)["error"]["code"] == "protocol_mismatch"
+
+
+def test_export_blocks_nonexistent_nested_game_subdir(tmp_path):
+    """Verify reject_game_dir_write catches non-existent nested paths inside protected dirs."""
+    exe = _require_rust_cli()
+    data_dir = tmp_path / "guard_data"
+    from hbrip.index_db import AssetIndexDB
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+    with AssetIndexDB(data_dir / "asset_index.sqlite"):
+        pass
+
+    nested_game_out = (
+        tmp_path / "HeavenBurnsRed_Data" / "StreamingAssets" / "does_not_exist" / "nested_out"
+    )
+    res = subprocess.run(
+        [
+            str(exe),
+            "--data-dir",
+            str(data_dir),
+            "--json",
+            "export",
+            "--bundle",
+            "any.bundle",
+            "--out",
+            str(nested_game_out),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res.returncode != 0
+    assert json.loads(res.stdout)["error"]["code"] == "invalid_argument"
+    assert not nested_game_out.exists()
