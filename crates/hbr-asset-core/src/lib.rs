@@ -813,7 +813,8 @@ impl AssetCore {
 
         // Check L2 derived_cache hit (works in BOTH RW and RO modes!)
         {
-            let cache_hit = self.cache_db().or_else(|| self.open_db_ro().ok()).and_then(|mut db| {
+            let cache_hit = self.cache_db().or_else(|| self.open_db_ro().ok())
+                .and_then(|mut db| {
                     db.get_derived_cache(&cache_key, Some(&closure.dep_fingerprint))
                         .ok()
                         .flatten()
@@ -929,7 +930,7 @@ impl AssetCore {
                 .and_then(|p| fs::read(p).ok())
                 .or_else(|| result.text_preview.as_deref().map(|s| s.as_bytes().to_vec()));
             if let Some(raw) = raw_text_bytes {
-                let story_doc = decode_story_or_text(&raw, effective_key);
+                let story_doc = decode_story_or_text(&raw, meta.internal_id.as_deref().or(effective_key));
                 let worker_already_decrypted = result
                     .metadata
                     .get("decrypted_lua")
@@ -1081,7 +1082,8 @@ impl AssetCore {
             let cache_key = compute_preview_cache_key(req, &stamp_fp);
             let wav_dst = out_dir.join(format!("{cache_key}.wav"));
 
-            let db_hit = self.cache_db().or_else(|| self.open_db_ro().ok()).and_then(|mut db| {
+            let db_hit = self.cache_db().or_else(|| self.open_db_ro().ok())
+                .and_then(|mut db| {
                     db.get_derived_cache(&cache_key, Some(&stamp_fp))
                         .ok()
                         .flatten()
@@ -1815,7 +1817,6 @@ impl AssetCore {
         fs::create_dir_all(&out_dir)?;
         let mut final_exported = Vec::new();
 
-
         let commit_res: AssetResult<()> = (|| {
             if req.conflict == ConflictPolicy::Error {
                 let mut seen_dsts: HashSet<String> = HashSet::new();
@@ -1850,7 +1851,7 @@ impl AssetCore {
             for (item_stage_dir, rel) in &staged_entries {
                 let src = safe_join_under(item_stage_dir, rel)?;
                 if !src.is_file() {
-                    continue;
+                    return Err(AssetError::io(format!("missing staged file: {}", src.display())));
                 }
                 let mut dst = safe_join_under(&out_dir, rel)?;
                 if dst.exists() {
@@ -2467,14 +2468,19 @@ fn publish_file(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 fn export_issues(resp: &Value) -> Vec<String> {
-    let mut issues: Vec<String> = resp["skipped_files"].as_array().into_iter().flatten()
-        .filter_map(Value::as_str).map(str::to_owned).collect();
+    let mut issues = Vec::new();
     for row in resp["skipped_records"].as_array().into_iter().flatten() {
         let detail = row.as_array().into_iter().flatten()
             .filter_map(Value::as_str).collect::<Vec<_>>().join(": ");
         if !detail.is_empty() {
             issues.push(detail);
         }
+    }
+    // Older workers may only send a flat list. Current workers also
+    // include the same failures in the more informative record list.
+    if issues.is_empty() {
+        issues.extend(resp["skipped_files"].as_array().into_iter().flatten()
+            .filter_map(Value::as_str).map(str::to_owned));
     }
     if let Some(types) = resp["skipped_types"].as_object() {
         for (kind, count) in types {

@@ -1025,6 +1025,32 @@ mod tests {
     }
 
     #[test]
+    fn resume_tracks_dependencies_and_options() {
+        let dir = std::env::temp_dir().join(format!("hbr_resume_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target");
+        let dep = dir.join("dep");
+        fs::write(&target, b"data").unwrap();
+        fs::write(&dep, b"dep").unwrap();
+        let mut req = BatchBundleExtractRequest {
+            targets: vec![target.clone()], index_db_path: dir.join("index"), out_dir: dir.clone(),
+            ledger_path: dir.join("ledger"), types: None, path_glob: None, mesh_format: "glb".into(),
+            force: false, memory_budget_bytes: None,
+        };
+        let fingerprint = |r: &BatchBundleExtractRequest| {
+            export_fingerprint(r, &target, std::slice::from_ref(&dep)).unwrap()
+        };
+        let initial = fingerprint(&req);
+        assert_ne!(initial, export_fingerprint(&req, &target, &[]).unwrap());
+        fs::write(&dep, b"new dep").unwrap();
+        let updated = fingerprint(&req);
+        assert_ne!(initial, updated);
+        req.mesh_format = "obj".into();
+        assert_ne!(updated, fingerprint(&req));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn parse_byte_size_handles_iec_suffixes() {
         assert_eq!(parse_byte_size("4G").unwrap(), 4 * (1 << 30));
         assert_eq!(parse_byte_size("512M").unwrap(), 512 * (1 << 20));

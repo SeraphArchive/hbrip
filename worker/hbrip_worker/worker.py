@@ -500,7 +500,7 @@ def _find_target_objects(
         return [
             obj for obj in objects
             if obj.type.name != "AssetBundle"
-            and (cont.get((obj.assets_file.name, obj.path_id)) or "").replace(chr(92), "/").casefold()
+            and (cont.get((obj.assets_file.name, obj.path_id)) or "").replace("\\", "/").casefold()
             == base.casefold()
             and (sub is None or _obj_name(obj).casefold() == sub.casefold())
         ]

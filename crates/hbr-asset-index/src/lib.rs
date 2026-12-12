@@ -998,7 +998,14 @@ impl AssetIndexDb {
             .optional()
             .map_err(map_sql_err)?
             .and_then(|s| s.parse::<i64>().ok());
-        let need_l0_reingest = has_aliases || self.l0_revision_changed
+        let aliases_changed = if has_aliases {
+            // Rebuild mappings once for v2 databases that had collapsed aliases.
+            tx.execute("INSERT OR IGNORE INTO meta(key,value) VALUES(?1,'1')",
+                [format!("version:{version_id}:alias_mapping")]).map_err(map_sql_err)? != 0
+        } else {
+            false
+        };
+        let need_l0_reingest = aliases_changed || self.l0_revision_changed
             || stored_ver_l0_rev
                 .or(stored_global_l0_rev)
                 .map(|r| r != L0_PARSER_REVISION)
@@ -1275,8 +1282,7 @@ impl AssetIndexDb {
         scan: &BundleScanOutput,
         verified_digest: Option<&[u8]>,
     ) -> AssetResult<()> {
-        let path = self.best_local_path_for_bundle(bundle_id)?;
-        let physical = path.as_deref().and_then(|p| file_stamp(Path::new(p)).map(|stamp| (p, stamp)));
+        let physical = file_stamp(Path::new(&scan.path)).map(|stamp| (scan.path.as_str(), stamp));
         self.commit_scan(bundle_id, scan, verified_digest, physical)
     }
 
@@ -1425,7 +1431,7 @@ impl AssetIndexDb {
         }
         if let Some((path, (size, mtime))) = physical {
             tx.execute(
-                "UPDATE local_file SET verified_digest = ?1, size = ?4, mtime_ns = ?5
+                "UPDATE local_file SET verified_digest = COALESCE(?1, verified_digest), size = ?4, mtime_ns = ?5
                  WHERE bundle_id = ?2 AND abs_path = ?3",
                 params![verified_digest, bundle_id, path, size as i64, mtime as i64],
             )
@@ -1596,23 +1602,25 @@ impl AssetIndexDb {
                     "vb.availability IN ('installed', 'cached', 'fetched')"
                 };
                 let sql = format!(
-                    "SELECT vb.bundle_id, vb.bundle_file,
-                            (SELECT lf.abs_path FROM local_file lf
-                             WHERE lf.bundle_id = vb.bundle_id
-                               AND lf.relative_path NOT LIKE 'Sound/%'
-                               AND lf.relative_path NOT LIKE 'persistent/Sound/%'
-                             ORDER BY CASE lf.source WHEN 'install' THEN 0 WHEN 'cache' THEN 1 ELSE 2 END
-                             LIMIT 1) AS abs_path,
-                            b.status, b.parser_revision, b.size
+                    "SELECT vb.bundle_id, vb.bundle_file, chosen.abs_path,
+                            b.status, b.parser_revision, b.size, chosen.size, chosen.mtime_ns
                      FROM version_bundle vb
                      JOIN bundle b ON b.id = vb.bundle_id
+                     LEFT JOIN local_file chosen ON chosen.id = (
+                         SELECT lf.id FROM local_file lf
+                         WHERE lf.bundle_id = vb.bundle_id
+                           AND lf.relative_path NOT LIKE 'Sound/%'
+                           AND lf.relative_path NOT LIKE 'persistent/Sound/%'
+                         ORDER BY CASE WHEN lf.installation_id = ?2 THEN 0 ELSE 1 END,
+                                  CASE lf.source WHEN 'install' THEN 0 WHEN 'cache' THEN 1 ELSE 2 END, lf.id
+                         LIMIT 1)
                      WHERE vb.version_id = ?1
                        AND {avail_clause}
                      ORDER BY vb.bundle_id ASC"
                 );
                 let mut stmt = self.conn.prepare(&sql).map_err(map_sql_err)?;
                 let rows = stmt
-                    .query_map(params![vid], |r| {
+                    .query_map(params![vid, self.installation_for_version(Some(vid))?], |r| {
                         Ok((
                             r.get::<_, i64>(0)?,
                             r.get::<_, String>(1)?,
@@ -1620,19 +1628,26 @@ impl AssetIndexDb {
                             r.get::<_, String>(3)?,
                             r.get::<_, i64>(4)?,
                             r.get::<_, i64>(5)?,
+                            r.get::<_, Option<i64>>(6)?,
+                            r.get::<_, Option<i64>>(7)?,
                         ))
                     })
                     .map_err(map_sql_err)?;
 
                 for row in rows {
-                    let (bid, bfile, abs_path, status, rev, cat_sz) = row.map_err(map_sql_err)?;
+                    let (bid, bfile, abs_path, status, rev, cat_sz, size, mtime) = row.map_err(map_sql_err)?;
                     if let Some(fset) = &filter_set {
                         if !fset.contains(bfile.as_str()) {
                             continue;
                         }
                     }
                     if status == "indexed" && rev == L1_PARSER_REVISION && !opts.verify_digests {
-                        continue;
+                        // A direct index/build need not be preceded by catalog/open.
+                        let Some(path) = abs_path.as_deref() else { continue };
+                        let stored = size.zip(mtime).map(|(s, t)| (s as u64, t as i128));
+                        if stored.is_some() && file_stamp(Path::new(path)) == stored {
+                            continue;
+                        }
                     }
                     if status == "stale" || status == "failed" || status == "indexed" {
                         recheck.insert(bid);
@@ -2965,28 +2980,14 @@ impl AssetIndexDb {
         })
     }
 
-    fn best_local_path_for_bundle(&self, bundle_id: i64) -> AssetResult<Option<String>> {
-        self.conn
-            .query_row(
-                "SELECT abs_path FROM local_file
-                 WHERE bundle_id = ?1
-                 ORDER BY CASE source WHEN 'install' THEN 0 WHEN 'cache' THEN 1 ELSE 2 END
-                 LIMIT 1",
-                params![bundle_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(map_sql_err)
-    }
-
-    fn best_local_file_with_rel(&self, bundle_id: i64) -> AssetResult<Option<(String, String)>> {
+    fn best_local_file_with_rel(&self, bundle_id: i64, version_id: i64) -> AssetResult<Option<(String, String)>> {
         self.conn
             .query_row(
                 "SELECT abs_path, relative_path FROM local_file
                  WHERE bundle_id = ?1
-                 ORDER BY CASE source WHEN 'install' THEN 0 WHEN 'cache' THEN 1 ELSE 2 END
+                 ORDER BY CASE WHEN installation_id = ?2 THEN 0 ELSE 1 END, CASE source WHEN 'install' THEN 0 WHEN 'cache' THEN 1 ELSE 2 END
                  LIMIT 1",
-                params![bundle_id],
+                params![bundle_id, self.installation_for_version(Some(version_id))?],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
@@ -3213,8 +3214,13 @@ impl AssetIndexDb {
                 ));
             };
 
+        if let Some(obj) = &asset.object {
+            if obj.bundle_file != bfile && bname.as_ref() != Some(&obj.bundle_file) {
+                return Err(AssetError::invalid_argument("object and address refer to different bundles"));
+            }
+        }
         let availability = Availability::parse(&avail_str).unwrap_or(Availability::Missing);
-        let local_with_rel = self.best_local_file_with_rel(bid)?;
+        let local_with_rel = self.best_local_file_with_rel(bid, vid)?;
         let is_sound_backed = local_with_rel
             .as_ref()
             .map(|(_, rel)| is_sound_backed_relative_path(Some(rel.as_str())))
@@ -3614,7 +3620,7 @@ impl AssetIndexDb {
                 .optional()
                 .map_err(map_sql_err)?;
             if let Some((bid, bfile, bname, chash, av, sz, crc)) = row {
-                let lp = self.best_local_path_for_bundle(bid)?;
+                let lp = self.best_local_file_with_rel(bid, version_id)?.map(|(path, _)| path);
                 out.push(DependencyStatus {
                     bundle_file: bfile,
                     bundle_name: bname,
@@ -3789,6 +3795,14 @@ impl AssetIndexDb {
         fp_parts.sort();
         fp_parts.dedup();
         let mut h = Sha256::new();
+        // Keep the selected owner distinct from dependencies even when two
+        // addresses have the same set of bundles.
+        h.update(target_bfile.as_bytes());
+        h.update([0]);
+        if let Some(iid) = &meta.internal_id {
+            h.update(iid.as_bytes());
+        }
+        h.update([0]);
         for path in &all_local_paths {
             if let Some((size, mtime)) = file_stamp(path) {
                 h.update(size.to_le_bytes());

@@ -608,3 +608,36 @@ def test_audit_regressions_catalog_flags_presets_closure_index_gc_and_help(tmp_p
     r_diff = _run("diff", f"--db={db_l0}", "--from=1", "--to=2", "--no-l1")
     assert r_diff.returncode == 0, r_diff.stderr + r_diff.stdout
     assert "deps +" in r_diff.stdout
+
+
+def test_same_content_aliases_and_replaced_file(tmp_path):
+    game = _make_fake_game(tmp_path / "HBR")
+    aa = game / "HeavenBurnsRed_Data" / "StreamingAssets" / "aa"
+    sw = aa / "StandaloneWindows64"
+    for name in ("a.bundle", "b.bundle"):
+        (sw / name).write_bytes(b"abc")
+    (aa / "catalog.bin").write_bytes(build_synthetic_catalog(
+        [("a.bundle", "first", "11" * 16, 3), ("b.bundle", "second", "11" * 16, 3)],
+        [("Assets/A.bytes", ["a.bundle"]), ("Assets/B.bytes", ["b.bundle"])],
+    ))
+    db = tmp_path / "index.sqlite"
+
+    def ingest():
+        res = _run("advanced", "index", "--aa", str(aa), "--db", str(db),
+                   "--l0-only", "--no-auto-cache", "--no-local-list")
+        assert res.returncode == 0, res.stderr + res.stdout
+
+    ingest()
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM version_bundle").fetchone() == (2,)
+        conn.execute("UPDATE bundle SET status='indexed', parser_revision=1")
+    (sw / "a.bundle").write_bytes(b"new contents")
+    ingest()
+    with sqlite3.connect(db) as conn:
+        rows = conn.execute(
+            "SELECT a.key, v.bundle_file, b.status FROM asset_address a "
+            "JOIN version_bundle v ON a.owner_bundle_id=v.bundle_id AND a.version_id=v.version_id "
+            "JOIN bundle b ON b.id=v.bundle_id ORDER BY a.key"
+        ).fetchall()
+        assert rows == [("Assets/A.bytes", "a.bundle", "stale"),
+                        ("Assets/B.bytes", "b.bundle", "indexed")]
