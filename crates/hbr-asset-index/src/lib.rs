@@ -228,17 +228,25 @@ fn map_sql_err(e: rusqlite::Error) -> AssetError {
 
 impl AssetIndexDb {
     pub fn open_rw(path: impl AsRef<Path>) -> AssetResult<Self> {
+        Self::open_with_timeout(path, Duration::from_secs(10))
+    }
+
+    pub fn try_open_rw(path: impl AsRef<Path>) -> AssetResult<Self> {
+        Self::open_with_timeout(path, Duration::ZERO)
+    }
+
+    fn open_with_timeout(path: impl AsRef<Path>, timeout: Duration) -> AssetResult<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let writer_lock = SingleWriterLock::acquire(&path, Duration::from_secs(10))?;
+        let writer_lock = SingleWriterLock::acquire(&path, timeout)?;
         let mut conn = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )
         .map_err(map_sql_err)?;
-        conn.busy_timeout(Duration::from_secs(10))
+        conn.busy_timeout(timeout)
             .map_err(map_sql_err)?;
         // Enable WAL when filesystem supports it, with bounded checkpoint/file growth (02 §5)
         let _ = conn.execute_batch("PRAGMA journal_mode=WAL;");
@@ -516,7 +524,8 @@ impl AssetIndexDb {
             let exact: Option<i64> = self
                 .conn
                 .query_row(
-                    "SELECT MAX(id) FROM version WHERE source = ?1",
+                    "SELECT COALESCE(MAX(CASE WHEN id = (SELECT value FROM meta WHERE key = 'active_version:' || ?1)
+                        THEN id END), MAX(id)) FROM version WHERE source = ?1",
                     params![src],
                     |r| r.get(0),
                 )
@@ -526,7 +535,8 @@ impl AssetIndexDb {
             }
         }
         self.conn
-            .query_row("SELECT MAX(id) FROM version", [], |r| r.get(0))
+            .query_row("SELECT COALESCE(MAX(CASE WHEN id = (SELECT value FROM meta WHERE key = 'active_version')
+                        THEN id END), MAX(id)) FROM version", [], |r| r.get(0))
             .map_err(map_sql_err)
     }
 
@@ -612,6 +622,12 @@ impl AssetIndexDb {
         self.ensure_writable()?;
         let now = utc_now_iso();
 
+        if let Some(raw) = raw_catalog_bytes {
+            if hex_lower(&Sha256::digest(raw)) != selection.catalog_digest {
+                return Err(AssetError::version_changed("catalog changed while opening it"));
+            }
+        }
+
         let existing_ver: Option<i64> = self
             .conn
             .query_row(
@@ -677,6 +693,11 @@ impl AssetIndexDb {
             .map_err(map_sql_err)?;
             tx.last_insert_rowid()
         };
+
+        for key in ["active_version".to_owned(), format!("active_version:{}", selection.channel)] {
+            tx.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+                params![key, version_id.to_string()]).map_err(map_sql_err)?;
+        }
 
         if let Some(raw) = raw_catalog_bytes {
             let has_snap: bool = tx
@@ -762,6 +783,10 @@ impl AssetIndexDb {
         }
 
         let mut bundle_ids: HashMap<String, i64> = HashMap::with_capacity(resolution.bundles.len());
+        // SQLite v2 keys version_bundle by content. Scope duplicate locators
+        // separately so upserting an alias cannot overwrite the first location.
+        let mut seen_content = HashSet::new();
+        let mut has_aliases = false;
         let mut new_bundles = 0usize;
         let mut reused_indexed_bundles = 0usize;
 
@@ -806,10 +831,19 @@ impl AssetIndexDb {
                 .map_err(map_sql_err)?;
 
             for (bfile, rec) in &resolution.bundles {
+                let mut identity = rec.identity;
+                if !seen_content.insert(identity) {
+                    has_aliases = true;
+                    let mut hash = Sha256::new();
+                    hash.update(b"hbrip:alias:v1");
+                    hash.update(identity);
+                    hash.update(bfile.as_bytes());
+                    identity = hash.finalize().into();
+                }
                 let is_local = rec.availability.is_locally_readable();
                 let is_sound_backed = is_sound_backed_relative_path(rec.relative_path.as_deref());
                 let (bid, bundle_load_failed) = if let Some((id, status, prev)) =
-                    existing_bundles.get(&rec.identity[..]).cloned()
+                    existing_bundles.get(&identity[..]).cloned()
                 {
                     let mut load_failed =
                         status == "failed" && prior_load_failed_bids.contains(&id);
@@ -859,7 +893,7 @@ impl AssetIndexDb {
                     };
                     ins_bundle
                         .execute(params![
-                            &rec.identity[..],
+                            &identity[..],
                             rec.logical_name,
                             rec.catalog_hash,
                             rec.catalog_size as i64,
@@ -871,7 +905,7 @@ impl AssetIndexDb {
                         .map_err(map_sql_err)?;
                     let id = tx.last_insert_rowid();
                     existing_bundles.insert(
-                        rec.identity.to_vec(),
+                        identity.to_vec(),
                         (id, init_status.to_string(), init_rev),
                     );
                     (id, false)
@@ -948,7 +982,7 @@ impl AssetIndexDb {
             .optional()
             .map_err(map_sql_err)?
             .and_then(|s| s.parse::<i64>().ok());
-        let need_l0_reingest = self.l0_revision_changed
+        let need_l0_reingest = has_aliases || self.l0_revision_changed
             || stored_ver_l0_rev
                 .or(stored_global_l0_rev)
                 .map(|r| r != L0_PARSER_REVISION)
@@ -2067,7 +2101,7 @@ impl AssetIndexDb {
         };
         let mut sql = String::from(
             "SELECT aa.id, aa.key, aa.internal_id, td.name, aa.owner_bundle_id,
-                    vb.bundle_file, vb.availability, b.status, b.size
+                    vb.bundle_file, vb.availability, b.status, b.size, aa.location_ordinal
              FROM asset_address aa
              LEFT JOIN type_dict td ON td.id = aa.type_id
              LEFT JOIN version_bundle vb ON vb.version_id = aa.version_id AND vb.bundle_id = aa.owner_bundle_id
@@ -2222,7 +2256,7 @@ impl AssetIndexDb {
                     index_status: r.get(7)?,
                     path_id: None,
                     size: r.get::<_, Option<i64>>(8)?.map(|s| s.max(0) as u64),
-                    extra: BTreeMap::new(),
+                    extra: BTreeMap::from([("location_ordinal".into(), serde_json::Value::from(r.get::<_, i64>(9)?))]),
                 })
             })
             .map_err(map_sql_err)?;
@@ -2516,34 +2550,23 @@ impl AssetIndexDb {
 
         let mut sql = format!(
             "SELECT o.file_id, o.path_id, o.class_id, o.byte_size, sf.bundle_id, sf.internal_name,
-                    {key_expr} AS obj_key
+                    {key_expr} AS obj_key, COALESCE(v.bundle_file, b.bundle_name),
+                    v.availability, b.status
              FROM object o
              JOIN serialized_file sf ON sf.id = o.file_id
+             JOIN bundle b ON b.id = sf.bundle_id
+             LEFT JOIN version_bundle v ON v.bundle_id = sf.bundle_id AND v.version_id = ?1
              WHERE 1=1"
         );
-        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
-        let mut p_idx = 1usize;
-
-        let filter_vid = q
-            .version_id
-            .or_else(|| if q.source.is_some() { cov.version_id } else { None });
-        if let Some(vid) = filter_vid {
-            sql.push_str(&format!(
-                " AND EXISTS (SELECT 1 FROM version_bundle vb WHERE vb.version_id = ?{p_idx} AND vb.bundle_id = sf.bundle_id)"
-            ));
-            binds.push(vid.into());
-            p_idx += 1;
+        let mut binds: Vec<rusqlite::types::Value> = vec![cov.version_id.into()];
+        let mut p_idx = 2usize;
+        if cov.version_id.is_some() || q.source.is_some() || q.version_id.is_some() {
+            sql.push_str(" AND v.bundle_id IS NOT NULL");
         }
         if let Some(avail) = q.availability {
-            if let Some(vid) = cov.version_id {
-                sql.push_str(&format!(
-                    " AND EXISTS (SELECT 1 FROM version_bundle vb WHERE vb.version_id = ?{p_idx} AND vb.bundle_id = sf.bundle_id AND vb.availability = ?{})",
-                    p_idx + 1
-                ));
-                binds.push(vid.into());
-                binds.push(avail.as_str().to_string().into());
-                p_idx += 2;
-            }
+            sql.push_str(&format!(" AND v.availability = ?{p_idx}"));
+            binds.push(avail.as_str().to_string().into());
+            p_idx += 1;
         }
         if let Some(st) = &q.status {
             sql.push_str(&format!(
@@ -2657,9 +2680,9 @@ impl AssetIndexDb {
                     internal_id: Some(sf_name),
                     asset_type: Some(Self::format_class_name(cid, &class_dict)),
                     bundle_id: Some(bid),
-                    bundle_file: None,
-                    availability: None,
-                    index_status: Some("indexed".to_string()),
+                    bundle_file: r.get(7)?,
+                    availability: r.get::<_, Option<String>>(8)?.as_deref().and_then(Availability::parse),
+                    index_status: r.get(9)?,
                     path_id: Some(pid),
                     size: Some(bsize.max(0) as u64),
                     extra,
@@ -3062,7 +3085,7 @@ impl AssetIndexDb {
                             .as_deref()
                             .map(|want| m.3.as_deref() == Some(want))
                             .unwrap_or(true);
-                        ord_ok && iid_ok
+                        ord_ok && iid_ok && asset.bundle_file.as_ref().map_or(true, |bf| bf == &m.1 || m.2.as_ref() == Some(bf))
                     })
                     .map(|(m, _)| m.clone());
                 match chosen {
@@ -5320,6 +5343,31 @@ fn available_disk_bytes(dir: &Path) -> Option<u64> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn object_results_follow_active_catalog_and_include_locator() {
+        let dir = std::env::temp_dir().join(format!("hbr_object_scope_{}", std::process::id()));
+        let db = AssetIndexDb::open_rw(dir.join("db.sqlite")).unwrap();
+        db.conn.execute_batch("
+            INSERT INTO version(id,source,catalog_source,catalog_digest,created_at)
+                VALUES(1,'global','installed','a','now'),(2,'global','installed','b','now');
+            INSERT INTO bundle(id,identity,status) VALUES(1,X'01','indexed'),(2,X'02','indexed');
+            INSERT INTO version_bundle(version_id,bundle_id,logical_name,bundle_file,availability)
+                VALUES(1,1,'a','a.bundle','installed'),(2,2,'b','b.bundle','cached');
+            INSERT INTO serialized_file(id,bundle_id,internal_name) VALUES(1,1,'A'),(2,2,'B');
+            INSERT INTO object(file_id,path_id,class_id) VALUES(1,17,213),(2,17,213);
+        ").unwrap();
+        let q = AssetQuery { kind: QueryKind::Objects, limit: 10, ..Default::default() };
+        let page = db.query(&q).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].bundle_file.as_deref(), Some("b.bundle"));
+        assert_eq!(page.items[0].availability, Some(Availability::Cached));
+        db.conn.execute("INSERT INTO meta VALUES('active_version','1')", []).unwrap();
+        assert_eq!(db.query(&q).unwrap().items[0].bundle_file.as_deref(), Some("a.bundle"));
+        assert!(AssetIndexDb::try_open_rw(dir.join("db.sqlite")).is_err());
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn open_rw_and_ro_share_schema_v2() {

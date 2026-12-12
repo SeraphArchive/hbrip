@@ -479,54 +479,32 @@ def _find_target_objects(
     asset_key: str | None,
     object_spec: dict | None,
     internal_id: str | None = None,
+    target_cabs: set[str] | None = None,
 ):
-    """Select matching objects from `env` by ObjectKey, exact internal_id/asset_key, or fallback."""
+    """Only bundle browsing may select a representative object."""
+    objects = [
+        obj for obj in env.objects
+        if target_cabs is None or getattr(obj.assets_file, "name", None) in target_cabs
+    ]
     if object_spec and object_spec.get("path_id") is not None:
         want_sf = object_spec.get("serialized_file")
         want_pid = int(object_spec["path_id"])
-        out = []
-        for obj in env.objects:
-            sf_name = getattr(getattr(obj, "assets_file", None), "name", None)
-            if obj.path_id == want_pid and (not want_sf or sf_name == want_sf):
-                out.append(obj)
-        return out
+        return [
+            obj for obj in objects if obj.path_id == want_pid
+            and (not want_sf or obj.assets_file.name.casefold() == want_sf.casefold())
+        ]
 
-    def _match_path_query(query: str) -> tuple[list, list]:
+    query = internal_id or asset_key
+    if query:
         base, sub = _split_subasset(query)
-        base_low = base.lower()
-        sub_low = sub.lower() if sub else None
-        exact = []
-        suffix = []
-        for obj in env.objects:
-            if obj.type.name == "AssetBundle":
-                continue
-            sf_name = getattr(getattr(obj, "assets_file", None), "name", None)
-            cp = (cont.get((sf_name, obj.path_id)) or "").replace("\\", "/").lower()
-            if cp == base_low:
-                exact.append(obj)
-            elif cp and (cp.endswith("/" + base_low) or base_low.endswith("/" + cp)):
-                suffix.append(obj)
-        if sub_low:
-            exact_sub = [o for o in exact if _obj_name(o).lower() == sub_low]
-            if exact_sub:
-                exact = exact_sub
-            suffix_sub = [o for o in suffix if _obj_name(o).lower() == sub_low]
-            if suffix_sub:
-                suffix = suffix_sub
-        return exact, suffix
+        return [
+            obj for obj in objects
+            if obj.type.name != "AssetBundle"
+            and (cont.get((obj.assets_file.name, obj.path_id)) or "").replace(chr(92), "/").casefold()
+            == base.casefold()
+            and (sub is None or _obj_name(obj).casefold() == sub.casefold())
+        ]
 
-    exact_i, suffix_i = _match_path_query(internal_id) if internal_id else ([], [])
-    if exact_i:
-        return exact_i
-    exact_k, suffix_k = _match_path_query(asset_key) if asset_key else ([], [])
-    if exact_k:
-        return exact_k
-    if suffix_i:
-        return suffix_i
-    if suffix_k:
-        return suffix_k
-
-    # Fallback: first non-AssetBundle meaningful object
     preferred = (
         "Texture2D",
         "Sprite",
@@ -539,7 +517,7 @@ def _find_target_objects(
     )
     by_type = {t: [] for t in preferred}
     others = []
-    for obj in env.objects:
+    for obj in objects:
         t = obj.type.name
         if t == "AssetBundle":
             continue
@@ -744,9 +722,12 @@ def _handle_preview(params: dict, guard: PathGuard, cache: BoundedEnvCache) -> d
             "serialized_file": params.get("target_serialized_file"),
         }
 
-    env, cache_hit = cache.get_or_load(bundle_paths, dep_fp)
+    env, cache_hit, cabs = cache.get_or_load_with_cabs(bundle_paths, dep_fp)
     cont = _container_map(env)
-    targets = _find_target_objects(env, cont, asset_key, object_spec, internal_id=internal_id)
+    targets = _find_target_objects(
+        env, cont, asset_key, object_spec, internal_id=internal_id,
+        target_cabs=cabs.get(str(bundle_paths[0]), set()),
+    )
     if not targets:
         raise LookupError("no matching Unity object found in bundle closure")
 
@@ -1186,7 +1167,7 @@ def _handle_export_loaded(
         sf = obj.assets_file
         if sf is None or sf.name not in target_cabs:
             continue
-        if target_sf is not None and sf.name != target_sf:
+        if target_sf is not None and sf.name.casefold() != target_sf.casefold():
             continue
         if target_path_id is not None and obj.path_id != target_path_id:
             continue

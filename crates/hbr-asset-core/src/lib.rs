@@ -336,6 +336,15 @@ impl AssetCore {
         AssetIndexDb::open_ro(&cfg.storage.index_db)
     }
 
+    // Cache maintenance must never queue behind a full L1 scan.
+    fn cache_db(&self) -> Option<AssetIndexDb> {
+        let cfg = self.snapshot_config();
+        if cfg.read_only_db {
+            return None;
+        }
+        AssetIndexDb::try_open_rw(&cfg.storage.index_db).ok()
+    }
+
     fn open_db_rw(&self) -> AssetResult<AssetIndexDb> {
         let cfg = self.snapshot_config();
         if cfg.read_only_db {
@@ -804,23 +813,16 @@ impl AssetCore {
 
         // Check L2 derived_cache hit (works in BOTH RW and RO modes!)
         {
-            let cache_hit = if cfg.read_only_db {
-                self.open_db_ro().ok().and_then(|mut db| {
+            let cache_hit = self.cache_db().or_else(|| self.open_db_ro().ok()).and_then(|mut db| {
                     db.get_derived_cache(&cache_key, Some(&closure.dep_fingerprint))
                         .ok()
                         .flatten()
-                })
-            } else {
-                self.open_db_rw().ok().and_then(|mut db| {
-                    db.get_derived_cache(&cache_key, Some(&closure.dep_fingerprint))
-                        .ok()
-                        .flatten()
-                })
-            };
+                });
             if let Some((loc, meta_val)) = cache_hit {
                 if let Some(mut cached) = meta_val
                     .and_then(|v| serde_json::from_value::<PreviewResult>(v).ok())
                 {
+                    cached.asset = req.asset.clone();
                     cached.from_cache = true;
                     if loc.is_some() {
                         cached.file_path = loc;
@@ -862,10 +864,7 @@ impl AssetCore {
             .collect();
 
         // Forward resolved `internal_id` (falling back to `asset.key`) so Addressables aliases work cleanly
-        let effective_key = meta
-            .internal_id
-            .as_deref()
-            .or(req.asset.key.as_deref());
+        let effective_key = req.asset.key.as_deref();
 
         let worker_val = self.worker.call(
             "preview",
@@ -876,7 +875,7 @@ impl AssetCore {
                 "format": req.format,
                 "dep_fingerprint": closure.dep_fingerprint,
                 "asset_key": effective_key,
-                "internal_id": meta.internal_id,
+                "internal_id": effective_key.and(meta.internal_id.as_deref()),
                 "object": req.asset.object,
                 "allow_raw_fallback": req.allow_raw_fallback,
             }),
@@ -962,7 +961,7 @@ impl AssetCore {
 
         // Store in L2 derived_cache with LRU eviction (skip writes in RO mode)
         if !cfg.read_only_db {
-            if let Ok(mut db) = self.open_db_rw() {
+            if let Some(mut db) = self.cache_db() {
                 let sz = result
                     .file_path
                     .as_deref()
@@ -1082,19 +1081,11 @@ impl AssetCore {
             let cache_key = compute_preview_cache_key(req, &stamp_fp);
             let wav_dst = out_dir.join(format!("{cache_key}.wav"));
 
-            let db_hit = if cfg.read_only_db {
-                self.open_db_ro().ok().and_then(|mut db| {
+            let db_hit = self.cache_db().or_else(|| self.open_db_ro().ok()).and_then(|mut db| {
                     db.get_derived_cache(&cache_key, Some(&stamp_fp))
                         .ok()
                         .flatten()
-                })
-            } else {
-                self.open_db_rw().ok().and_then(|mut db| {
-                    db.get_derived_cache(&cache_key, Some(&stamp_fp))
-                        .ok()
-                        .flatten()
-                })
-            };
+                });
             let mut from_cache = db_hit
                 .as_ref()
                 .and_then(|(loc, _)| loc.as_deref())
@@ -1145,7 +1136,7 @@ impl AssetCore {
                 }
                 from_cache = false;
                 if !cfg.read_only_db {
-                    if let Ok(mut db) = self.open_db_rw() {
+                    if let Some(mut db) = self.cache_db() {
                         let sz = fs::metadata(&wav_dst).map(|md| md.len()).unwrap_or(0);
                         let _ = db.put_derived_cache(
                             &cache_key,
@@ -1320,6 +1311,7 @@ impl AssetCore {
         let mut bundles_processed = 0usize;
         let total_items = plan.len() as u64;
 
+        let mut skipped = Vec::new();
         let stage_res: AssetResult<()> = (|| {
             for (item_idx, item) in plan.iter().enumerate() {
                 if let Some(c) = cancel {
@@ -1690,6 +1682,16 @@ impl AssetCore {
                             }
                         }
 
+                        let issues = export_issues(&resp);
+                        if batch_rels.is_empty() && (asset.key.is_some() || asset.object.is_some()) {
+                            return Err(if issues.is_empty() {
+                                AssetError::not_found("no matching exportable object in target bundle")
+                            } else {
+                                AssetError::unsupported(issues.join("; "))
+                            });
+                        }
+                        skipped.extend(issues);
+
                         // Bundle-internal CRIWARE audio (`Assets/Contents/Sound/**.acb`/`.awb`):
                         // when `--audio-format` is requested, transcode extracted `.acb`/`.awb` files!
                         if !req.raw_only {
@@ -1812,7 +1814,7 @@ impl AssetCore {
         // Phase 3: Commit from per-item staging -> output_dir with traversal guard & conflict policy
         fs::create_dir_all(&out_dir)?;
         let mut final_exported = Vec::new();
-        let mut skipped = Vec::new();
+
 
         let commit_res: AssetResult<()> = (|| {
             if req.conflict == ConflictPolicy::Error {
@@ -2451,10 +2453,28 @@ impl AssetRepository for Arc<AssetCore> {
     }
 }
 
+fn export_issues(resp: &Value) -> Vec<String> {
+    let mut issues: Vec<String> = resp["skipped_files"].as_array().into_iter().flatten()
+        .filter_map(Value::as_str).map(str::to_owned).collect();
+    for row in resp["skipped_records"].as_array().into_iter().flatten() {
+        let detail = row.as_array().into_iter().flatten()
+            .filter_map(Value::as_str).collect::<Vec<_>>().join(": ");
+        if !detail.is_empty() {
+            issues.push(detail);
+        }
+    }
+    if let Some(types) = resp["skipped_types"].as_object() {
+        for (kind, count) in types {
+            issues.push(format!("{kind}: {count} skipped"));
+        }
+    }
+    issues
+}
+
 fn compute_preview_cache_key(req: &PreviewRequest, dep_fp: &str) -> String {
     let asset = &req.asset;
     let mut h = Sha256::new();
-    h.update(b"hbrip:preview:v2\0");
+    h.update(b"hbrip:preview:v3\0");
     h.update(L2_PARSER_REVISION.to_string().as_bytes());
     h.update(b"\0");
     h.update(asset.source.as_bytes());
