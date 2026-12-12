@@ -640,6 +640,23 @@ pub struct BatchBundleExtractSummary {
     pub accumulator: ReportAccumulator,
 }
 
+fn export_fingerprint(req: &BatchBundleExtractRequest, target: &Path, deps: &[PathBuf]) -> AssetResult<String> {
+    let mut hash = sha2::Sha256::new();
+    hash.update(b"hbrip:export:v1");
+    hash.update(json!([req.types, req.path_glob, req.mesh_format]).to_string().as_bytes());
+    for path in std::iter::once(target).chain(deps.iter().map(PathBuf::as_path)) {
+        let meta = fs::metadata(path)?;
+        let mtime = meta.modified()?.duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_nanos();
+        let name = path.as_os_str().as_encoded_bytes();
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name);
+        hash.update(meta.len().to_le_bytes());
+        hash.update(mtime.to_le_bytes());
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 /// Extract a list of Unity bundle files into `out_dir` using persistent UnityPy worker,
 /// resume ledger, dependency closure, and `_skipped.log`.
 pub fn extract_bundles_batch(
@@ -652,31 +669,29 @@ pub fn extract_bundles_batch(
     core.worker.add_writable_root(out_canon.clone());
 
     let mut ledger = ResumeLedger::open(&req.ledger_path)?;
-    let todo: Vec<PathBuf> = req
-        .targets
-        .iter()
-        .filter(|p| req.force || !ledger.is_done(p))
-        .cloned()
-        .collect();
-    let skipped_ledger = req.targets.len().saturating_sub(todo.len());
-
-    // Truncate stale `_skipped.log` on fresh (non-resume) runs; preserve on resumes.
-    truncate_skipped_log(&req.out_dir, todo.len() == req.targets.len());
-
-    let db = AssetIndexDb::open_ro(&req.index_db_path).ok();
+    let db = AssetIndexDb::open_ro(&req.index_db_path)?;
+    let mut skipped_ledger = 0usize;
     let max_bundles = plan_max_bundles(resolve_memory_budget(req.memory_budget_bytes));
     let mut acc = ReportAccumulator::default();
     let mut bundles_done = 0usize;
     let mut bundles_failed = 0usize;
 
-    for target in &todo {
+    let mut fresh = true;
+    for target in &req.targets {
+        let (mut dep_paths, truncated) = db.resolve_local_bundle_closure(target, max_bundles)?;
+        dep_paths.sort();
+        let fingerprint = export_fingerprint(req, target, &dep_paths)?;
+        if !req.force && !truncated && ledger.export_done(target, &fingerprint, &out_canon) {
+            skipped_ledger += 1;
+            continue;
+        }
+        if fresh {
+            truncate_skipped_log(&req.out_dir, req.force || !ledger.has_entries()?);
+            fresh = false;
+        }
         if let Some(root) = coarse_bundle_root(target) {
             core.worker.add_allowed_root(root);
         }
-        let (dep_paths, truncated) = db
-            .as_ref()
-            .and_then(|d| d.resolve_local_bundle_closure(target, max_bundles).ok())
-            .unwrap_or_default();
         for dp in &dep_paths {
             if let Some(root) = coarse_bundle_root(dp) {
                 core.worker.add_allowed_root(root);
@@ -718,7 +733,7 @@ pub fn extract_bundles_batch(
                     skip_recs.push((
                         "(closure)".to_string(),
                         target.to_string_lossy().into_owned(),
-                        "dependency closure truncated at the bundle cap; some hierarchy nodes may be incomplete or land in _unnamed".to_string(),
+                        "dependency closure incomplete (missing file or bundle cap); some hierarchy nodes may be incomplete or land in _unnamed".to_string(),
                     ));
                 }
                 if let Some(arr) = resp.get("skipped_records").and_then(Value::as_array) {
@@ -736,8 +751,17 @@ pub fn extract_bundles_batch(
                 }
                 append_skipped_log(&req.out_dir, &skip_recs)?;
                 acc.merge_into(&skip_types, u64::from(truncated), nfiles as u64);
-                ledger.record(target, "done", nfiles)?;
-                bundles_done += 1;
+                let outputs: Vec<String> = serde_json::from_value(resp["exported_rel_files"].clone())
+                    .map_err(|e| AssetError::protocol_mismatch(format!("invalid export manifest: {e}")))?;
+                if !skip_recs.is_empty() || resp["skipped_files"].as_array().is_some_and(|v| !v.is_empty())
+                    || export_fingerprint(req, target, &dep_paths)? != fingerprint
+                {
+                    ledger.record(target, "partial", nfiles)?;
+                    bundles_failed += 1;
+                } else {
+                    ledger.record_export(target, &fingerprint, &outputs)?;
+                    bundles_done += 1;
+                }
             }
             Err(e) => {
                 if matches!(
@@ -874,7 +898,7 @@ pub fn run_all_batch(core: &AssetCore, req: &RunAllRequest) -> AssetResult<RunAl
                 AssetError::protocol_mismatch(format!("invalid worker scan_bundle payload: {e}"))
             })
         };
-        let _ = db.scan_l1_pending_advanced(&opts, Some(&mut fb));
+        db.scan_l1_pending_advanced(&opts, Some(&mut fb))?;
         drop(db);
 
         let _ = write_manifest(&cat, &req.out_dir.join("catalog"))?;
@@ -927,7 +951,7 @@ pub fn run_all_batch(core: &AssetCore, req: &RunAllRequest) -> AssetResult<RunAl
                 AssetError::protocol_mismatch(format!("invalid worker scan_bundle payload: {e}"))
             })
         };
-        let _ = db.scan_l1_pending_advanced(&opts, Some(&mut fb));
+        db.scan_l1_pending_advanced(&opts, Some(&mut fb))?;
     }
 
     let ext_sum = extract_bundles_batch(

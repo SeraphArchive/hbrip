@@ -31,6 +31,11 @@ impl ResumeLedger {
                  mtime  REAL,
                  status TEXT,
                  nfiles INT
+             );
+             CREATE TABLE IF NOT EXISTS export_context(
+                 bundle TEXT PRIMARY KEY,
+                 fingerprint TEXT NOT NULL,
+                 outputs TEXT NOT NULL
              );",
         )
         .map_err(|e| AssetError::io(e.to_string()))?;
@@ -71,6 +76,35 @@ impl ResumeLedger {
             }
             None => false,
         }
+    }
+
+    pub fn has_entries(&self) -> AssetResult<bool> {
+        self.conn.query_row("SELECT EXISTS(SELECT 1 FROM done)", [], |r| r.get(0))
+            .map_err(|e| AssetError::io(e.to_string()))
+    }
+
+    pub fn export_done(&self, path: &Path, fingerprint: &str, out: &Path) -> bool {
+        if !self.is_done(path) {
+            return false;
+        }
+        let row = self.conn.query_row(
+            "SELECT outputs FROM export_context WHERE bundle = ?1 AND fingerprint = ?2",
+            params![path.to_string_lossy().as_ref(), fingerprint], |r| r.get::<_, String>(0),
+        );
+        row.ok().and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .is_some_and(|files| files.iter().all(|f| out.join(f).is_file()))
+    }
+
+    pub fn record_export(&mut self, path: &Path, fingerprint: &str, outputs: &[String]) -> AssetResult<()> {
+        let files = serde_json::to_string(outputs).map_err(|e| AssetError::internal(e.to_string()))?;
+        // A crash between updates leaves no matching context and forces a retry.
+        self.conn.execute("DELETE FROM export_context WHERE bundle = ?1",
+            params![path.to_string_lossy().as_ref()]).map_err(|e| AssetError::io(e.to_string()))?;
+        self.record(path, "done", outputs.len())?;
+        self.conn.execute("INSERT INTO export_context VALUES(?1, ?2, ?3)",
+            params![path.to_string_lossy().as_ref(), fingerprint, files])
+            .map_err(|e| AssetError::io(e.to_string()))?;
+        Ok(())
     }
 
     /// Upsert one bundle's status (`"done"` or `"failed"`) and exported file count.
@@ -117,6 +151,15 @@ mod tests {
         led.record(&target, "done", 5).unwrap();
         assert!(led.is_done(&target));
 
+        let output = dir.join("result.txt");
+        fs::write(&output, b"ok").unwrap();
+        led.record_export(&target, "cfg1", &["result.txt".to_string()]).unwrap();
+        assert!(led.export_done(&target, "cfg1", &dir));
+        assert!(!led.export_done(&target, "cfg2", &dir));
+        fs::remove_file(output).unwrap();
+        assert!(!led.export_done(&target, "cfg1", &dir));
+        led.record(&target, "partial", 1).unwrap();
+        assert!(!led.is_done(&target));
         drop(led);
         let _ = fs::remove_dir_all(&dir);
     }

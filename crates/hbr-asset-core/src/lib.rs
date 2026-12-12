@@ -333,7 +333,7 @@ impl AssetCore {
 
     fn open_db_ro(&self) -> AssetResult<AssetIndexDb> {
         let cfg = self.snapshot_config();
-        AssetIndexDb::open_ro(&cfg.storage.index_db)
+        AssetIndexDb::open_snapshot(&cfg.storage.index_db)
     }
 
     // Cache maintenance must never queue behind a full L1 scan.
@@ -1865,12 +1865,7 @@ impl AssetCore {
                             skipped.push(dst.to_string_lossy().into_owned());
                             continue;
                         }
-                        ConflictPolicy::Overwrite => {
-                            #[cfg(windows)]
-                            {
-                                let _ = fs::remove_file(&dst);
-                            }
-                        }
+                        ConflictPolicy::Overwrite => {}
                         ConflictPolicy::Rename => {
                             dst = find_non_conflicting_path(&dst);
                         }
@@ -1879,10 +1874,7 @@ impl AssetCore {
                 if let Some(parent) = dst.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                if fs::rename(&src, &dst).is_err() {
-                    fs::copy(&src, &dst)?;
-                    let _ = fs::remove_file(&src);
-                }
+                publish_file(&src, &dst)?;
                 final_exported.push(dst.to_string_lossy().into_owned());
             }
             Ok(())
@@ -2453,6 +2445,27 @@ impl AssetRepository for Arc<AssetCore> {
     }
 }
 
+// A rename across volumes fails. Copy to a private sibling first so
+// an interrupted transfer never truncates the previous destination.
+fn publish_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    let mut input = fs::File::open(src)?;
+    let tmp = dst.with_file_name(format!(".hbrip-{}-{}.part", std::process::id(), next_nonce()));
+    let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let result = (|| {
+        std::io::copy(&mut input, &mut output)?;
+        output.sync_all()?;
+        drop(output);
+        fs::rename(&tmp, dst)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 fn export_issues(resp: &Value) -> Vec<String> {
     let mut issues: Vec<String> = resp["skipped_files"].as_array().into_iter().flatten()
         .filter_map(Value::as_str).map(str::to_owned).collect();
@@ -2920,6 +2933,23 @@ mod tests {
         let ok_dir = base.join("safe_exports");
         assert!(core.reject_game_dir_write(&ok_dir).is_ok());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn export_failures_are_visible_and_failed_publish_preserves_destination() {
+        let issues = export_issues(&serde_json::json!({
+            "skipped_records": [["Texture2D", "icon", "decode failure"]],
+            "skipped_types": {"AudioClip": 1}
+        }));
+        assert!(issues.iter().any(|s| s.contains("decode failure")));
+        assert!(issues.iter().any(|s| s.contains("AudioClip")));
+        let dir = std::env::temp_dir().join(format!("hbr_publish_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let dst = dir.join("result");
+        fs::write(&dst, b"previous").unwrap();
+        assert!(publish_file(&dir.join("missing"), &dst).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"previous");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

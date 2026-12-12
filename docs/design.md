@@ -55,7 +55,11 @@ and `hbr-asset-core`):
   `local_file`, `asset_address`, `dependency`, compressed `catalog_snapshot`),
   L1 (`serialized_file`, `object`, `external_ref`, `container_mapping`,
   `index_error`), L2 (`derived_cache` with LRU eviction), and `media_file` for
-  incremental `Sound/` CRIWARE indexing.
+  incremental `Sound/` CRIWARE indexing. Opening a catalog selects that version
+  for default queries, including after a rollback. The last installation that
+  opened a version scopes its media lookups. Standalone indexes remain usable
+  without a catalog. Additional logical names for identical contents in a single
+  catalog have separate v2 rows and may require an extra L1 scan.
 - `hbr-asset-core` provides transitive dependency closure loading (capped between
   128 and 4096 bundles with truncation reporting), batch extraction presets
   (`gamedata`/`scripts`/`translation`), SQLite resume ledgers (`extract*.sqlite`,
@@ -79,6 +83,12 @@ exports already represented there are reduced. Texture/sprite pairs are deduplic
 only when their exported bytes match. [Formats](formats.md) describes fidelity
 limits and fallback output.
 
+Address previews require the exact internal path and optional subasset name
+in the owner bundle. Only bundle browsing can choose a representative object.
+The export service checks dependencies before staging and publishes files one at
+a time. A failure during publication can leave earlier files in place. Cross-volume
+exports copy to a temporary sibling before replacing each destination.
+
 ## Scheduling, progress and resume
 
 `hbr-asset-core::batch` computes the bundle dependency closure cap from the
@@ -88,7 +98,10 @@ Worker while updating ledgers from a single Rust coordinator thread.
 `hbr-asset-core::ledger` compares input identity and file metadata. Failed work
 remains eligible for retry. Type commands use separate `extract_<types>.sqlite`
 files, so completing images does not mark models from the same bundle complete.
-Full extraction has its own ledger.
+Full extraction has its own ledger. Bundle resume also checks the dependency
+paths, sizes and modification times, export settings and presence of the listed
+outputs. Entries without export context run once to populate it. Incomplete
+closures and object errors remain eligible for retry. Media uses its own ledger.
 
 ## Output contract
 
@@ -136,7 +149,7 @@ and local JSON-RPC 2.0 service:
   and controlled temp-file handoff for previews and exports.
 - `hbr-asset-core`: implements `AssetRepository`, strict all-or-nothing
   dependency closure checks (`remote_only`/`load_failed` returns `unavailable`
-  with missing items and produces no partial export), staging-then-atomic-commit
+  with missing items and produces no partial export), staged, per-file atomic
   exports with path-traversal and game-directory write guards, L2 LRU preview
   cache, offline SHA-256 component installation, opt-in HTTPS CDN fetch (disabled
   by default, verified against catalog `BundleSize` and UnityFS CRC32, written

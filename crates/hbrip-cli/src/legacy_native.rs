@@ -486,7 +486,7 @@ pub fn run_plain_command(global: &GlobalOpts, cmd: &str, args: &[String]) -> Exi
                     ..Default::default()
                 };
                 let mut fb = worker_scan_fallback(&core);
-                let _ = db.scan_l1_pending_advanced(&opts, Some(&mut fb));
+                db.scan_l1_pending_advanced(&opts, Some(&mut fb))?;
                 db.local_bundles_for_types_or_glob(Some(&types), None)
             })();
             let targets = match scan_res {

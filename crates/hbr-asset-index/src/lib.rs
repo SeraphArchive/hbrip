@@ -299,6 +299,13 @@ impl AssetIndexDb {
         })
     }
 
+    /// Keep multi-statement resource lookups on the same committed snapshot.
+    pub fn open_snapshot(path: impl AsRef<Path>) -> AssetResult<Self> {
+        let db = Self::open_ro(path)?;
+        db.conn.execute_batch("BEGIN DEFERRED").map_err(map_sql_err)?;
+        Ok(db)
+    }
+
     fn check_schema_version_ro(conn: &Connection) -> AssetResult<()> {
         let val: Option<String> = conn
             .query_row(
@@ -694,6 +701,8 @@ impl AssetIndexDb {
             tx.last_insert_rowid()
         };
 
+        tx.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+            params![format!("version:{version_id}:installation"), installation_id]).map_err(map_sql_err)?;
         for key in ["active_version".to_owned(), format!("active_version:{}", selection.channel)] {
             tx.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
                 params![key, version_id.to_string()]).map_err(map_sql_err)?;
@@ -857,7 +866,14 @@ impl AssetIndexDb {
                         }
                         load_failed = false;
                     } else if status == "indexed" && prev == L1_PARSER_REVISION {
-                        reused_indexed_bundles += 1;
+                        let changed = rec.source_kind.as_ref().and_then(|sk|
+                            prior_lf_stamps.get(&(id, sk.clone()))
+                        ).is_some_and(|old| *old != (rec.file_size.map(|s| s as i64), rec.mtime_ns));
+                        if changed {
+                            upd_bundle_status.execute(params!["stale", prev, now, id]).map_err(map_sql_err)?;
+                        } else {
+                            reused_indexed_bundles += 1;
+                        }
                     } else if status == "indexed" && prev != L1_PARSER_REVISION {
                         upd_bundle_status
                             .execute(params!["stale", prev, now, id])
@@ -1259,6 +1275,34 @@ impl AssetIndexDb {
         scan: &BundleScanOutput,
         verified_digest: Option<&[u8]>,
     ) -> AssetResult<()> {
+        let path = self.best_local_path_for_bundle(bundle_id)?;
+        let physical = path.as_deref().and_then(|p| file_stamp(Path::new(p)).map(|stamp| (p, stamp)));
+        self.commit_scan(bundle_id, scan, verified_digest, physical)
+    }
+
+    fn store_scanned_file(&mut self, bid: i64, scan: &BundleScanOutput, digest: Option<&[u8]>,
+                          path: &str, stamp: FileStamp, require_digest: bool) -> AssetResult<()> {
+        if file_stamp(Path::new(path)) != Some(stamp) || (require_digest && digest.is_none()) {
+            self.conn.execute("UPDATE bundle SET status='stale' WHERE id=?1", [bid]).map_err(map_sql_err)?;
+            return Err(AssetError::version_changed(format!("cannot verify stable file: {path}")));
+        }
+        if let Some(actual) = digest {
+            let expected: Option<Vec<u8>> = self.conn.query_row(
+                "SELECT verified_digest FROM local_file WHERE bundle_id=?1 AND abs_path=?2
+                 AND verified_digest IS NOT NULL LIMIT 1", params![bid, path], |r| r.get(0)
+            ).optional().map_err(map_sql_err)?;
+            if expected.as_deref().is_some_and(|old| old != actual) {
+                // Keep the previous L1 rows for history. Never publish replacement
+                // bytes under an already verified identity.
+                self.record_l1_error(bid, None, "digest_mismatch", "local file digest changed", false)?;
+                return Err(AssetError::version_changed(format!("bundle digest mismatch: {path}")));
+            }
+        }
+        self.commit_scan(bid, scan, digest, Some((path, stamp)))
+    }
+
+    fn commit_scan(&mut self, bundle_id: i64, scan: &BundleScanOutput,
+                   verified_digest: Option<&[u8]>, physical: Option<(&str, FileStamp)>) -> AssetResult<()> {
         self.ensure_writable()?;
         let now = utc_now_iso();
         let tx = self.conn.transaction().map_err(map_sql_err)?;
@@ -1379,10 +1423,11 @@ impl AssetIndexDb {
             )
             .map_err(map_sql_err)?;
         }
-        if let Some(digest) = verified_digest {
+        if let Some((path, (size, mtime))) = physical {
             tx.execute(
-                "UPDATE local_file SET verified_digest = ?1 WHERE bundle_id = ?2",
-                params![digest, bundle_id],
+                "UPDATE local_file SET verified_digest = ?1, size = ?4, mtime_ns = ?5
+                 WHERE bundle_id = ?2 AND abs_path = ?3",
+                params![verified_digest, bundle_id, path, size as i64, mtime as i64],
             )
             .map_err(map_sql_err)?;
         }
@@ -1422,6 +1467,11 @@ impl AssetIndexDb {
             params![now, bundle_id],
         )
         .map_err(map_sql_err)?;
+        if error_code == "digest_mismatch" {
+            tx.execute("UPDATE version_bundle SET availability='load_failed' WHERE bundle_id=?1
+                        AND availability IN ('installed','cached','fetched')", [bundle_id])
+                .map_err(map_sql_err)?;
+        }
         if let Some(vid) = version_id {
             if error_code == "file_missing" {
                 tx.execute(
@@ -1532,6 +1582,7 @@ impl AssetIndexDb {
         };
 
         // Candidate tuple: (bundle_id, bundle_file, abs_path, catalog_size)
+        let mut recheck = HashSet::new();
         let mut candidates: Vec<(i64, String, String, u64)> = Vec::new();
         {
             let filter_set: Option<HashSet<&str>> = opts
@@ -1580,8 +1631,11 @@ impl AssetIndexDb {
                             continue;
                         }
                     }
-                    if status == "indexed" && rev == L1_PARSER_REVISION {
+                    if status == "indexed" && rev == L1_PARSER_REVISION && !opts.verify_digests {
                         continue;
+                    }
+                    if status == "stale" || status == "failed" || status == "indexed" {
+                        recheck.insert(bid);
                     }
                     if !opts.include_failed && status == "failed" {
                         continue;
@@ -1632,8 +1686,11 @@ impl AssetIndexDb {
                             continue;
                         }
                     }
-                    if status == "indexed" && rev == L1_PARSER_REVISION {
+                    if status == "indexed" && rev == L1_PARSER_REVISION && !opts.verify_digests {
                         continue;
+                    }
+                    if status == "stale" || status == "failed" || status == "indexed" {
+                        recheck.insert(bid);
                     }
                     if !opts.include_failed && status == "failed" {
                         continue;
@@ -1739,6 +1796,7 @@ impl AssetIndexDb {
                         let next_ref = &next_idx;
                         let stop_ref = &stop_flag;
                         let cancel_ref = opts.cancel;
+                        let recheck = &recheck;
                         s.spawn(move || loop {
                             if stop_ref.load(Ordering::Relaxed) {
                                 break;
@@ -1763,7 +1821,7 @@ impl AssetIndexDb {
                                 let after = file_stamp(p);
                                 let digest = if res.is_ok()
                                     && after == before
-                                    && (verify_digests
+                                    && (verify_digests || recheck.contains(bid)
                                         || (*cat_sz > 0
                                             && before.map(|(sz, _)| sz != *cat_sz).unwrap_or(false)))
                                 {
@@ -1823,7 +1881,7 @@ impl AssetIndexDb {
                         };
                         let step_res: AssetResult<()> = match res {
                             Ok(out) => {
-                                self.store_l1_scan_with_digest(bid, &out, digest.as_deref()).map(
+                                self.store_scanned_file(bid, &out, digest.as_deref(), &abs_path, before_stamp, verify_digests || recheck.contains(&bid)).map(
                                     |()| {
                                         summary.scanned += 1;
                                     },
@@ -1865,17 +1923,16 @@ impl AssetIndexDb {
                                         }
                                         match fb_res {
                                             Ok(fb_out) => {
-                                                let fb_digest = if verify_digests
+                                                let fb_digest = if verify_digests || recheck.contains(&bid)
                                                     || (cat_sz > 0 && fb_b.0 != cat_sz)
                                                 {
                                                     sha256_file_bytes(p).ok()
                                                 } else {
                                                     None
                                                 };
-                                                self.store_l1_scan_with_digest(
-                                                    bid,
-                                                    &fb_out,
-                                                    fb_digest.as_deref(),
+                                                self.store_scanned_file(
+                                                    bid, &fb_out, fb_digest.as_deref(), &abs_path, fb_b,
+                                                    verify_digests || recheck.contains(&bid),
                                                 )
                                                 .map(|()| {
                                                     summary.scanned += 1;
@@ -2002,6 +2059,12 @@ impl AssetIndexDb {
         Ok(summary)
     }
 
+    fn installation_for_version(&self, version: Option<i64>) -> AssetResult<Option<String>> {
+        let Some(id) = version else { return Ok(None) };
+        self.conn.query_row("SELECT value FROM meta WHERE key=?1",
+            [format!("version:{id}:installation")], |r| r.get(0)).optional().map_err(map_sql_err)
+    }
+
     pub fn coverage(&self, version_id: Option<i64>) -> AssetResult<IndexCoverage> {
         self.coverage_for_source(version_id, None)
     }
@@ -2017,7 +2080,8 @@ impl AssetIndexDb {
         };
         let media_indexed: i64 = self
             .conn
-            .query_row("SELECT COUNT(*) FROM media_file", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM media_file WHERE ?1 IS NULL OR installation_id=?1",
+                params![self.installation_for_version(vid)?], |r| r.get(0))
             .map_err(map_sql_err)?;
         let Some(v) = vid else {
             return Ok(IndexCoverage {
@@ -2556,7 +2620,7 @@ impl AssetIndexDb {
              JOIN serialized_file sf ON sf.id = o.file_id
              JOIN bundle b ON b.id = sf.bundle_id
              LEFT JOIN version_bundle v ON v.bundle_id = sf.bundle_id AND v.version_id = ?1
-             WHERE 1=1"
+             WHERE b.status = 'indexed'"
         );
         let mut binds: Vec<rusqlite::types::Value> = vec![cov.version_id.into()];
         let mut p_idx = 2usize;
@@ -2728,6 +2792,11 @@ impl AssetIndexDb {
         let mut binds: Vec<rusqlite::types::Value> = Vec::new();
         let mut p_idx = 1usize;
 
+        if let Some(iid) = self.installation_for_version(cov.version_id)? {
+            sql.push_str(" AND installation_id = ?1");
+            binds.push(iid.into());
+            p_idx += 1;
+        }
         if let Some(raw_cursor) = q.cursor.as_deref().filter(|s| !s.is_empty()) {
             match q.sort {
                 SortOrder::IdAsc => {
@@ -2935,9 +3004,11 @@ impl AssetIndexDb {
                 .query_row(
                     "SELECT source, relative_path, abs_path, magic, size, bank_name, cue_names_json, linked_awb_path
                      FROM media_file
-                     WHERE relative_path = ?1 OR abs_path = ?1 OR bank_name = ?1
+                     WHERE (relative_path = ?1 OR abs_path = ?1 OR bank_name = ?1)
+                     AND (?2 IS NULL OR installation_id = ?2)
+                     ORDER BY CASE source WHEN 'persistent' THEN 0 ELSE 1 END, id
                      LIMIT 1",
-                    params![mp],
+                    params![mp, self.installation_for_version(cov.version_id)?],
                     |r| {
                         Ok((
                             r.get(0)?,
@@ -3177,8 +3248,10 @@ impl AssetIndexDb {
                     )));
                 }
             }
-        } else {
+        } else if status == "indexed" {
             self.load_objects_for_bundle(bid, 200)?
+        } else {
+            Vec::new()
         };
 
         Ok(AssetMetadata {
@@ -3254,16 +3327,17 @@ impl AssetIndexDb {
         key: &str,
         cov: IndexCoverage,
     ) -> AssetResult<Option<AssetMetadata>> {
+        let iid = self.installation_for_version(cov.version_id)?;
         let hash_name = sound_file_hash_name(key);
         let row: Option<MediaQueryRow> = self
             .conn
             .query_row(
                 "SELECT source, relative_path, abs_path, magic, size, bank_name, cue_names_json, linked_awb_path
                  FROM media_file
-                 WHERE catalog_address = ?1 OR UPPER(relative_path) = ?2
+                 WHERE (catalog_address = ?1 OR UPPER(relative_path) = ?2) AND (?3 IS NULL OR installation_id=?3)
                  ORDER BY CASE source WHEN 'persistent' THEN 0 ELSE 1 END
                  LIMIT 1",
-                params![key, hash_name],
+                params![key, hash_name, iid],
                 |r| {
                     Ok((
                         r.get(0)?,
@@ -3330,14 +3404,14 @@ impl AssetIndexDb {
                 .conn
                 .prepare(
                     "SELECT source, abs_path FROM local_file
-                     WHERE relative_path LIKE 'Sound/%' OR relative_path LIKE 'persistent/Sound/%'
-                        OR source = 'install'
+                     WHERE (relative_path LIKE 'Sound/%' OR relative_path LIKE 'persistent/Sound/%'
+                        OR source = 'install') AND (?1 IS NULL OR installation_id=?1)
                      GROUP BY source
                      ORDER BY CASE source WHEN 'install' THEN 0 WHEN 'cache' THEN 1 ELSE 2 END",
                 )
                 .map_err(map_sql_err)?;
             let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .query_map(params![iid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
                 .map_err(map_sql_err)?;
             for item in rows {
                 let (src, sample) = item.map_err(map_sql_err)?;
@@ -3403,8 +3477,8 @@ impl AssetIndexDb {
                                 let linked: Option<String> = self
                                     .conn
                                     .query_row(
-                                        "SELECT abs_path FROM media_file WHERE content_md5 = ?1 LIMIT 1",
-                                        params![md5],
+                                        "SELECT abs_path FROM media_file WHERE content_md5 = ?1 AND (?2 IS NULL OR installation_id=?2) LIMIT 1",
+                                        params![md5, iid],
                                         |r| r.get(0),
                                     )
                                     .optional()
@@ -3715,6 +3789,12 @@ impl AssetIndexDb {
         fp_parts.sort();
         fp_parts.dedup();
         let mut h = Sha256::new();
+        for path in &all_local_paths {
+            if let Some((size, mtime)) = file_stamp(path) {
+                h.update(size.to_le_bytes());
+                h.update(mtime.to_le_bytes());
+            }
+        }
         for part in &fp_parts {
             h.update(part.as_bytes());
             h.update(b"\n");
@@ -5118,6 +5198,12 @@ impl AssetIndexDb {
             return Ok((Vec::new(), false));
         };
 
+        let latest_vid = match latest_vid {
+            Some(v) if self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM version_bundle WHERE version_id=?1 AND bundle_id=?2)",
+                params![v, root_bid], |r| r.get::<_, bool>(0)).map_err(map_sql_err)? => Some(v),
+            _ => None,
+        };
         let cap = max_bundles.max(1);
         let mut visited: HashSet<i64> = HashSet::new();
         visited.insert(root_bid);
@@ -5125,6 +5211,7 @@ impl AssetIndexDb {
         queue.push_back(root_bid);
         let mut dep_paths: Vec<PathBuf> = Vec::new();
         let mut truncated = false;
+        let mut missing = false;
 
         let mut l0_stmt = self
             .conn
@@ -5141,7 +5228,9 @@ impl AssetIndexDb {
                  JOIN external_ref er ON er.file_id = sf_src.id
                  JOIN serialized_file sf_target
                    ON sf_target.internal_name = er.cab COLLATE NOCASE
-                 WHERE sf_src.bundle_id = ?1 AND er.cab IS NOT NULL AND er.cab != ''",
+                 WHERE sf_src.bundle_id = ?1 AND er.cab IS NOT NULL AND er.cab != ''
+                   AND (?2 IS NULL OR EXISTS (SELECT 1 FROM version_bundle vb
+                       WHERE vb.version_id=?2 AND vb.bundle_id=sf_target.bundle_id))",
             )
             .map_err(map_sql_err)?;
 
@@ -5156,7 +5245,7 @@ impl AssetIndexDb {
                 }
             }
             let l1_rows = l1_stmt
-                .query_map(params![cur], |r| r.get::<_, i64>(0))
+                .query_map(params![cur, latest_vid], |r| r.get::<_, i64>(0))
                 .map_err(map_sql_err)?;
             for item in l1_rows {
                 next_ids.push(item.map_err(map_sql_err)?);
@@ -5176,6 +5265,9 @@ impl AssetIndexDb {
                         dep_paths.push(pb);
                         queue.push_back(dep_id);
                     }
+                } else {
+                    // Keep visiting the remaining dependencies for best-effort batch output.
+                    missing = true;
                 }
             }
             if truncated {
@@ -5183,7 +5275,7 @@ impl AssetIndexDb {
             }
         }
 
-        Ok((dep_paths, truncated))
+        Ok((dep_paths, truncated || missing))
     }
 }
 
@@ -5343,6 +5435,28 @@ fn available_disk_bytes(dir: &Path) -> Option<u64> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn digest_is_scoped_to_the_read_file_and_replacement_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("hbr_verify_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut db = AssetIndexDb::open_rw(dir.join("db.sqlite")).unwrap();
+        let target = dir.join("a.bundle");
+        fs::write(&target, b"one").unwrap();
+        let path = target.to_str().unwrap();
+        db.conn.execute("INSERT INTO bundle(id, identity) VALUES(1,X'11')", []).unwrap();
+        db.conn.execute("INSERT INTO local_file(installation_id,bundle_id,source,relative_path,abs_path)
+            VALUES('a',1,'install','a',?1),('b',1,'install','b','another')", [path]).unwrap();
+        let scan = BundleScanOutput { path: path.into(), unityfs_version: 6, flags: 0, serialized_files: vec![] };
+        db.store_scanned_file(1, &scan, Some(b"one"), path, file_stamp(&target).unwrap(), true).unwrap();
+        let count: i64 = db.conn.query_row("SELECT COUNT(*) FROM local_file WHERE verified_digest IS NOT NULL",
+            [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
+        fs::write(&target, b"two").unwrap();
+        assert!(db.store_scanned_file(1, &scan, Some(b"two"), path, file_stamp(&target).unwrap(), true).is_err());
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn object_results_follow_active_catalog_and_include_locator() {
